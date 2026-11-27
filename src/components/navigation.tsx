@@ -10,14 +10,13 @@ interface NavigationProps {
 export default function Navigation({ activeTab = "flml", onSelectTab }: NavigationProps) {
   const handleTabClick = (tab: "flml" | "architecture" | "life", path?: string) => {
     // Fire instantaneous scatter transition on click
-    if (typeof window !== "undefined") {
+    if (onSelectTab) {
+      onSelectTab(tab);
+    } else if (typeof window !== "undefined") {
       window.dispatchEvent(new CustomEvent("flml:tab_transition", { detail: tab }));
       window.scrollTo({ top: 0, left: 0, behavior: "instant" });
       document.documentElement.scrollTop = 0;
       document.body.scrollTop = 0;
-    }
-    if (onSelectTab) {
-      onSelectTab(tab);
     }
     if (path && path.startsWith("/#")) {
       const elem = document.querySelector(path.substring(1));

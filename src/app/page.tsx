@@ -61,7 +61,8 @@ export default function Home() {
     // Listen to tab transition requests from Logi Copilot or other global components
     const handleCopilotTabChange = (e: any) => {
       if (e.detail && (e.detail === "flml" || e.detail === "architecture" || e.detail === "life")) {
-        handleSelectTab(e.detail);
+        // Consume the event without broadcasting it again (which recurses).
+        setActiveTab(e.detail);
       }
     };
     window.addEventListener("flml:tab_transition", handleCopilotTabChange);

@@ -1,11 +1,12 @@
 "use client";
 
 import { useState, useEffect, useRef } from "react";
-import { motion, AnimatePresence } from "framer-motion";
+import { motion, AnimatePresence, useMotionValue, animate } from "framer-motion";
 import { useRouter } from "next/navigation";
 import Image from "next/image";
-import { 
-  Mic, MicOff, Volume2, VolumeX, Send, Sparkles, 
+import ByteSprite from "@/components/ByteSprite";
+import {
+  Mic, MicOff, Volume2, VolumeX, Send, Sparkles,
   X, ArrowRight, ShieldCheck, Compass, Move, Maximize2, Minimize2
 } from "lucide-react";
 
@@ -61,10 +62,32 @@ export default function GlobalLogiCopilot() {
   const [isOpen, setIsOpen] = useState(false);
 
   // Position of the Free-Floating Mascot in screen viewport
-  const [position, setPosition] = useState({ x: 0, y: 0 });
+  const mascotX = useMotionValue(0);
+  const mascotY = useMotionValue(0);
   const [isInitialized, setIsInitialized] = useState(false);
   const [isDragging, setIsDragging] = useState(false);
+  const [isWalking, setIsWalking] = useState(false);
+  const [walkGesture, setWalkGesture] = useState<"backflip" | "wave" | null>(null);
+  const [walkDirection, setWalkDirection] = useState<1 | -1>(-1);
   const hasUserMovedRef = useRef(false); // Track if user has manually moved the mascot
+  const idealPositionRef = useRef({ x: 0, y: 0 });
+  const isWalkingRef = useRef(false);
+  const walkDirectionRef = useRef<1 | -1>(-1);
+  const inactivityTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const returnTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const moveAnimRef = useRef<{ stop: () => void }[]>([]);
+
+  const [navigationPhase, setNavigationPhase] = useState<"moving" | "pointing" | "tapping" | "celebrating" | null>(null);
+  const [tapPoint, setTapPoint] = useState({ x: 0, y: 0 });
+  const navigationActiveRef = useRef(false);
+  const navigationRunRef = useRef(0);
+  const navigationTimersRef = useRef<ReturnType<typeof setTimeout>[]>([]);
+
+  useEffect(() => () => {
+    navigationRunRef.current++;
+    navigationTimersRef.current.forEach(clearTimeout);
+    moveAnimRef.current.forEach((control) => control.stop());
+  }, []);
 
   // Chat message state
   const [messages, setMessages] = useState<ChatMessage[]>([
@@ -81,9 +104,12 @@ export default function GlobalLogiCopilot() {
   const [speechBubbleText, setSpeechBubbleText] = useState("Hi there! Welcome to First Logic Meta Lab. How can I help you today? ✨");
   const [showSpeechBubble, setShowSpeechBubble] = useState(true);
   const [isExpandedHistory, setIsExpandedHistory] = useState(false); // Controls compact vs full history mode
-  
+
   // Voice Controls
   const [isVoiceMuted, setIsVoiceMuted] = useState(false);
+  const [isSpeaking, setIsSpeaking] = useState(false);
+  const [speechBeat, setSpeechBeat] = useState(0);
+  const speechRunRef = useRef(0);
   const [isListening, setIsListening] = useState(false);
   const [interimTranscript, setInterimTranscript] = useState("");
 
@@ -101,7 +127,15 @@ export default function GlobalLogiCopilot() {
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const bubbleTimeoutRef = useRef<any>(null);
   const chatDrawerRef = useRef<HTMLDivElement>(null);
-  const mascotRef = useRef<HTMLDivElement>(null);
+  const mascotRef = useRef<HTMLButtonElement>(null);
+
+  useEffect(() => () => {
+    speechRunRef.current++;
+    audioPlayerRef.current?.pause();
+    if (activeUtteranceRef.current && "speechSynthesis" in window) {
+      window.speechSynthesis.cancel();
+    }
+  }, []);
 
   // Track currently visible section in viewport
   const [activeSection, setActiveSection] = useState<string>("general");
@@ -172,7 +206,7 @@ export default function GlobalLogiCopilot() {
       ) {
         setIsOpen(false);
         if (!hasUserMovedRef.current) {
-          flyMascotTo(window.innerWidth - 120, Math.max(window.innerHeight - 150, 20));
+          flyMascotTo(window.innerWidth - 120, Math.max(window.innerHeight - 180, 20));
         }
       }
     };
@@ -183,12 +217,31 @@ export default function GlobalLogiCopilot() {
     };
   }, [isOpen]);
 
+  const stopMoveAnimations = () => {
+    moveAnimRef.current.forEach((ctrl) => ctrl.stop());
+    moveAnimRef.current = [];
+  };
+
+  const moveMascotTo = (
+    targetX: number,
+    targetY: number,
+    transition: Record<string, unknown> = { type: "spring", stiffness: 120, damping: 18 }
+  ) => {
+    stopMoveAnimations();
+    moveAnimRef.current = [
+      animate(mascotX, targetX, transition),
+      animate(mascotY, targetY, transition),
+    ];
+  };
+
   // Initialize Mascot Position to bottom-right corner
   useEffect(() => {
     if (typeof window !== "undefined") {
       const initX = Math.max(window.innerWidth - 120, 20);
-      const initY = Math.max(window.innerHeight - 150, 20); // Initial bottom right corner
-      setPosition({ x: initX, y: initY });
+      const initY = Math.max(window.innerHeight - 180, 20); // Initial bottom right corner
+      idealPositionRef.current = { x: initX, y: initY };
+      mascotX.set(initX);
+      mascotY.set(initY);
       setIsInitialized(true);
 
       // Auto-hide initial welcome bubble after 8 seconds
@@ -197,6 +250,178 @@ export default function GlobalLogiCopilot() {
       }, 8000);
     }
   }, []);
+
+  // Idle Walking Mode: after 5s without interaction, walk along the bottom of the screen.
+  // Any interaction during walking stops it and runs Logi back to the ideal position.
+  useEffect(() => {
+    if (!isInitialized || typeof window === "undefined") return;
+
+    const IDLE_WALK_DELAY_MS = 5_000;
+    const WALK_SPEED_PX_PER_SEC = 55;
+    const BACKFLIP_DURATION_MS = 1100;
+    const WAVE_DURATION_MS = 1400;
+    const motionPreference = window.matchMedia("(prefers-reduced-motion: reduce)");
+    let gestureUntil = 0;
+    let rafId = 0;
+    let lastFrameTime = 0;
+
+    const clearInactivityTimer = () => {
+      if (inactivityTimerRef.current) {
+        clearTimeout(inactivityTimerRef.current);
+        inactivityTimerRef.current = null;
+      }
+    };
+
+    const getIdealPosition = () => {
+      if (hasUserMovedRef.current) {
+        return idealPositionRef.current;
+      }
+      return {
+        x: Math.max(window.innerWidth - 120, 20),
+        y: Math.max(window.innerHeight - 180, 20),
+      };
+    };
+
+    const startWalking = () => {
+      if (document.hidden || motionPreference.matches || navigationActiveRef.current || isWalkingRef.current || isOpen || isDragging || isLoading || isListening || isSpeaking) return;
+      isWalkingRef.current = true;
+      gestureUntil = 0;
+      setWalkGesture(null);
+      setShowSpeechBubble(false);
+      setIsWalking(true);
+      stopMoveAnimations();
+
+      const mascotWidth = mascotRef.current?.offsetWidth || 120;
+      const mascotHeight = mascotRef.current?.offsetHeight || 130;
+      const walkY = Math.max(window.innerHeight - mascotHeight - 6, 20);
+      const minX = 20;
+      const maxX = Math.max(window.innerWidth - mascotWidth - 20, minX);
+      const startX = Math.min(Math.max(mascotX.get(), minX), maxX);
+      mascotX.set(startX);
+
+      // Smoothly step down to the bottom of the screen
+      const yAnim = animate(mascotY, walkY, { type: "tween", duration: 0.45, ease: "easeOut" });
+      moveAnimRef.current = [yAnim];
+
+      walkDirectionRef.current = startX + mascotWidth / 2 > window.innerWidth / 2 ? -1 : 1;
+      setWalkDirection(walkDirectionRef.current);
+
+      lastFrameTime = performance.now();
+      const step = (now: number) => {
+        if (!isWalkingRef.current) return;
+        const dt = Math.min((now - lastFrameTime) / 1000, 0.05);
+        lastFrameTime = now;
+
+        // Hold position while the gesture plays; never accumulate walking distance.
+        if (gestureUntil) {
+          if (now >= gestureUntil) {
+            gestureUntil = 0;
+            setWalkGesture(null);
+          }
+          rafId = window.requestAnimationFrame(step);
+          return;
+        }
+
+        const width = mascotRef.current?.offsetWidth || 120;
+        const currentMaxX = Math.max(window.innerWidth - width - 20, minX);
+        const centerX = Math.max(minX, Math.min(currentMaxX, (window.innerWidth - width) / 2));
+        const previousX = mascotX.get();
+        const direction = walkDirectionRef.current;
+        let nextX = previousX + direction * WALK_SPEED_PX_PER_SEC * dt;
+        const crossesCenter = direction === -1
+          ? previousX > centerX && nextX <= centerX
+          : previousX < centerX && nextX >= centerX;
+
+        if (crossesCenter) {
+          mascotX.set(centerX);
+          const gesture = direction === -1 ? "backflip" : "wave";
+          setWalkGesture(gesture);
+          gestureUntil = now + (gesture === "backflip" ? BACKFLIP_DURATION_MS : WAVE_DURATION_MS);
+          rafId = window.requestAnimationFrame(step);
+          return;
+        }
+
+        if (nextX <= minX) {
+          nextX = minX;
+          if (walkDirectionRef.current !== 1) {
+            walkDirectionRef.current = 1;
+            setWalkDirection(1);
+          }
+        } else if (nextX >= currentMaxX) {
+          nextX = currentMaxX;
+          if (walkDirectionRef.current !== -1) {
+            walkDirectionRef.current = -1;
+            setWalkDirection(-1);
+          }
+        }
+
+        mascotX.set(nextX);
+        rafId = window.requestAnimationFrame(step);
+      };
+
+      rafId = window.requestAnimationFrame(step);
+    };
+
+    const stopWalkingAndReturn = () => {
+      if (!isWalkingRef.current) return;
+      isWalkingRef.current = false;
+      gestureUntil = 0;
+      setWalkGesture(null);
+      window.cancelAnimationFrame(rafId);
+      setIsWalking(false);
+
+      const ideal = getIdealPosition();
+      setWalkDirection(ideal.x >= mascotX.get() ? 1 : -1);
+      setBotState("move");
+      moveMascotTo(ideal.x, ideal.y, { type: "tween", duration: 1.35, ease: "easeInOut" });
+
+      if (returnTimerRef.current) clearTimeout(returnTimerRef.current);
+      returnTimerRef.current = setTimeout(() => {
+        setBotState((prev) => (prev === "move" ? "idle" : prev));
+      }, 1350);
+    };
+
+    const scheduleWalking = () => {
+      clearInactivityTimer();
+      if (document.hidden || motionPreference.matches || navigationActiveRef.current || isOpen || isDragging || isLoading || isListening || isSpeaking) return;
+      inactivityTimerRef.current = setTimeout(startWalking, IDLE_WALK_DELAY_MS);
+    };
+
+    const handleUserInteraction = () => {
+      if (isWalkingRef.current) {
+        stopWalkingAndReturn();
+      }
+      scheduleWalking();
+    };
+
+    const handleMotionChange = () => {
+      stopWalkingAndReturn();
+      scheduleWalking();
+    };
+    motionPreference.addEventListener("change", handleMotionChange);
+    document.addEventListener("visibilitychange", handleMotionChange);
+    scheduleWalking();
+
+    const events: (keyof WindowEventMap)[] = [
+      "pointerdown",
+      "pointermove",
+      "keydown",
+      "wheel",
+      "scroll",
+      "touchstart",
+    ];
+    events.forEach((evt) => window.addEventListener(evt, handleUserInteraction, { passive: true }));
+
+    return () => {
+      clearInactivityTimer();
+      window.cancelAnimationFrame(rafId);
+      gestureUntil = 0;
+      setWalkGesture(null);
+      motionPreference.removeEventListener("change", handleMotionChange);
+      document.removeEventListener("visibilitychange", handleMotionChange);
+      events.forEach((evt) => window.removeEventListener(evt, handleUserInteraction));
+    };
+  }, [isInitialized, isOpen, isDragging, isLoading, isListening, isSpeaking, navigationPhase]);
 
   // Auto-scroll chat
   useEffect(() => {
@@ -262,27 +487,30 @@ export default function GlobalLogiCopilot() {
     return () => {
       try {
         rec.stop();
-      } catch (err) {}
+      } catch (err) { }
     };
   }, []);
 
   // Stop currently playing speech synthesis or audio
   const stopSpeaking = () => {
+    // Invalidate callbacks from the previous utterance before cancellation fires them.
+    speechRunRef.current++;
+    setIsSpeaking(false);
     if (typeof window !== "undefined" && "speechSynthesis" in window) {
       try {
         window.speechSynthesis.cancel();
-      } catch (err) {}
+      } catch (err) { }
     }
     if (audioPlayerRef.current) {
       try {
         audioPlayerRef.current.pause();
         audioPlayerRef.current.currentTime = 0;
-      } catch (err) {}
+      } catch (err) { }
     }
     if (audioContextRef.current && audioContextRef.current.state !== "closed") {
       try {
         audioContextRef.current.suspend();
-      } catch (err) {}
+      } catch (err) { }
     }
     activeUtteranceRef.current = null;
     if (botState === "speaking") {
@@ -335,8 +563,19 @@ export default function GlobalLogiCopilot() {
   // Speak AI text aloud with intelligent multilingual detection and audio fallback
   const speakText = (text: string) => {
     if (isVoiceMuted || typeof window === "undefined") return;
-    
+
     stopSpeaking();
+    const run = speechRunRef.current;
+    const startMouth = () => {
+      if (run !== speechRunRef.current) return;
+      setIsSpeaking(true);
+      setBotState("speaking");
+    };
+    const stopMouth = () => {
+      if (run !== speechRunRef.current) return;
+      setIsSpeaking(false);
+      setBotState((previous) => previous === "speaking" ? "idle" : previous);
+    };
 
     // Clean markdown, links, and action tags before speech
     const cleanSpeech = text
@@ -353,7 +592,7 @@ export default function GlobalLogiCopilot() {
       // Select best matching voice installed on user OS / browser, prioritizing male voices when available
       const voices = (window.speechSynthesis && window.speechSynthesis.getVoices?.()) || [];
       const langPrefix = lang.split("-")[0].toLowerCase();
-      
+
       const candidateVoices = voices.filter(
         (v) =>
           v.lang.toLowerCase() === lang.toLowerCase() ||
@@ -384,24 +623,23 @@ export default function GlobalLogiCopilot() {
         const audio = new Audio(audioUrl);
         audio.crossOrigin = "anonymous";
         audioPlayerRef.current = audio;
-        
+
         // Pitch shift down with playbackRate or Web Audio DSP to transform into an authentic, deeper male voice
         audio.playbackRate = 0.88; // Lowers resonant pitch by 12% into natural male acoustic register
 
-        audio.onplay = () => {
-          setBotState("speaking");
-        };
-        audio.onended = () => {
-          setBotState("idle");
-        };
+        // Only animate audible playback, not loading or buffering time.
+        audio.onplaying = startMouth;
+        audio.onwaiting = stopMouth;
+        audio.onpause = stopMouth;
+        audio.onended = stopMouth;
         audio.onerror = (e) => {
           console.warn("Audio element error:", e);
-          setBotState("idle");
+          stopMouth();
         };
 
         audio.play().catch((playErr) => {
           console.warn("Audio play fallback error:", playErr);
-          setBotState("idle");
+          stopMouth();
         });
         return;
       }
@@ -420,22 +658,21 @@ export default function GlobalLogiCopilot() {
         // Pitch 0.72 forces the synthetic voice engine into a deeper male vocal formant
         utterance.pitch = 0.72;
 
-        utterance.onstart = () => {
-          setBotState("speaking");
-        };
-
-        utterance.onend = () => {
-          setBotState("idle");
-        };
-
-        utterance.onerror = () => {
-          setBotState("idle");
+        utterance.onstart = startMouth;
+        utterance.onresume = startMouth;
+        utterance.onpause = stopMouth;
+        utterance.onend = stopMouth;
+        utterance.onerror = stopMouth;
+        utterance.onboundary = () => {
+          // Native voices that expose word boundaries can restart the syllable cycle.
+          if (run === speechRunRef.current) setSpeechBeat((beat) => beat + 1);
         };
 
         activeUtteranceRef.current = utterance;
         window.speechSynthesis.speak(utterance);
       }
     } catch (e) {
+      stopMouth();
       console.warn("TTS error:", e);
     }
   };
@@ -450,7 +687,7 @@ export default function GlobalLogiCopilot() {
     if (isListening) {
       try {
         speechRecRef.current.stop();
-      } catch (err) {}
+      } catch (err) { }
       setIsListening(false);
       setBotState("idle");
     } else {
@@ -476,11 +713,17 @@ export default function GlobalLogiCopilot() {
   };
 
   // Physically fly the Mascot to target screen coordinates
-  const flyMascotTo = (targetX: number, targetY: number) => {
+  const flyMascotTo = (targetX: number, targetY: number, arrival: "happy" | "wave" = "happy") => {
+    if (returnTimerRef.current) {
+      clearTimeout(returnTimerRef.current);
+      returnTimerRef.current = null;
+    }
+    isWalkingRef.current = false;
+    setIsWalking(false);
     setBotState("flight");
-    setPosition({ x: targetX, y: targetY });
+    moveMascotTo(targetX, targetY);
     setTimeout(() => {
-      setBotState("happy");
+      setBotState(arrival);
       setTimeout(() => setBotState("idle"), 1200);
     }, 900);
   };
@@ -493,6 +736,92 @@ export default function GlobalLogiCopilot() {
     } else {
       flyMascotTo(window.innerWidth - 100, Math.max(40, window.innerHeight - 380));
     }
+  };
+
+  const cancelNavigation = () => {
+    navigationRunRef.current++;
+    navigationTimersRef.current.forEach(clearTimeout);
+    navigationTimersRef.current = [];
+    navigationActiveRef.current = false;
+    setNavigationPhase(null);
+    stopMoveAnimations();
+  };
+
+  // Touch the actual navigation button only after Logi has arrived and pointed.
+  const navigateWithMascot = (button: HTMLElement, afterOpen?: () => void) => {
+    cancelNavigation();
+    const run = navigationRunRef.current;
+    const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    navigationActiveRef.current = true;
+    isWalkingRef.current = false;
+    setIsWalking(false);
+    if (inactivityTimerRef.current) clearTimeout(inactivityTimerRef.current);
+    if (returnTimerRef.current) clearTimeout(returnTimerRef.current);
+    setIsOpen(false);
+    setShowSpeechBubble(false);
+    setNavigationPhase("moving");
+
+    const later = (callback: () => void, delay: number) => {
+      navigationTimersRef.current.push(setTimeout(() => {
+        if (run === navigationRunRef.current) callback();
+      }, delay));
+    };
+    const locate = () => {
+      const target = button.getBoundingClientRect();
+      const mascot = mascotRef.current?.getBoundingClientRect();
+      const width = mascot?.width || 120;
+      const height = mascot?.height || 130;
+      // The pointing sprite's raised fingertip is at 76% across, 10% down.
+      const x = Math.max(8, Math.min(window.innerWidth - width - 8, target.left + target.width / 2 - width * 0.76));
+      const y = Math.max(8, Math.min(window.innerHeight - height - 8, target.bottom - height * 0.10 + 5));
+      return { x, y, contactX: x + width * 0.76, contactY: target.bottom - 1 };
+    };
+    const destination = locate();
+    setWalkDirection(destination.x < mascotX.get() ? -1 : 1);
+    const duration = reducedMotion ? 0 : Math.min(1.8, Math.max(0.85,
+      Math.hypot(destination.x - mascotX.get(), destination.y - mascotY.get()) / 650));
+    const travel = [
+      animate(mascotX, destination.x, { duration, ease: "easeInOut" }),
+      animate(mascotY, destination.y, { duration, ease: "easeInOut" }),
+    ];
+    moveAnimRef.current = travel;
+
+    void Promise.all(travel).then(() => {
+      if (run !== navigationRunRef.current || !button.isConnected) return;
+      // Re-measure after travel in case the viewport changed while moving.
+      const contact = locate();
+      mascotX.set(contact.x);
+      mascotY.set(contact.y);
+      setTapPoint({ x: contact.contactX, y: contact.contactY });
+      setNavigationPhase("pointing");
+      later(() => {
+        moveAnimRef.current = [animate(mascotY, contact.y - 6, {
+          duration: reducedMotion ? 0 : 0.18, ease: "easeOut",
+        })];
+        later(() => {
+          if (!button.isConnected) { cancelNavigation(); return; }
+          setNavigationPhase("tapping");
+          button.click();
+          later(() => {
+            setNavigationPhase("celebrating");
+            later(() => {
+              navigationActiveRef.current = false;
+              setNavigationPhase(null);
+              setBotState("idle");
+              if (afterOpen) {
+                afterOpen();
+              } else {
+                const rest = hasUserMovedRef.current ? idealPositionRef.current : {
+                  x: Math.max(8, window.innerWidth - (mascotRef.current?.offsetWidth || 120) - 20),
+                  y: Math.max(20, window.innerHeight - (mascotRef.current?.offsetHeight || 130) - 70),
+                };
+                moveMascotTo(rest.x, rest.y, { duration: reducedMotion ? 0 : 1.1, ease: "easeInOut" });
+              }
+            }, reducedMotion ? 100 : 650);
+          }, reducedMotion ? 100 : 300);
+        }, reducedMotion ? 0 : 180);
+      }, reducedMotion ? 100 : 450);
+    });
   };
 
   // Execute Site Navigation Actions from AI token tags (e.g. [[NAVIGATE:clients:healine]])
@@ -635,7 +964,7 @@ export default function GlobalLogiCopilot() {
 
           // 2. Mascot flies up to the "Life" button
           setBotState("flight");
-          setPosition({ x: Math.max(rect.left - 30, 20), y: Math.max(rect.top + 10, 20) });
+          moveMascotTo(Math.max(rect.left - 30, 20), Math.max(rect.top + 10, 20));
           triggerBubble("Clicking Life for you… ✨", 2200);
 
           // 3. After mascot lands, trigger the click animation & tab switch
@@ -670,8 +999,7 @@ export default function GlobalLogiCopilot() {
             }
           }
 
-          // 2. Switch tab if not already on architecture (unless targetSub is empty or general)
-          window.dispatchEvent(new CustomEvent("flml:tab_transition", { detail: "architecture" }));
+          // Wait for the visible finger tap before changing the Architecture tab.
 
           const findAndFlyToSection = () => {
             // First check if side menu button exists (e.g. sidemenu-planner)
@@ -712,30 +1040,13 @@ export default function GlobalLogiCopilot() {
                   }, 1800);
                 }, 400);
               }, 400);
-            } else {
-              // General architecture view
-              const targetNavBtn = document.getElementById("nav-tab-architecture");
-              const rect = targetNavBtn ? targetNavBtn.getBoundingClientRect() : { left: 140, top: 40 };
-
-              setBotState("flight");
-              flyMascotTo(Math.max(rect.left - 20, 20), Math.max(rect.top - 50, 20));
-              triggerBubble("Opening Architecture… ⚡", 2200);
-
-              setTimeout(() => {
-                setBotState("tap");
-                targetNavBtn?.click();
-                setTimeout(() => {
-                  setBotState("happy");
-                  setTimeout(() => {
-                    returnMascotToRest();
-                  }, 1800);
-                }, 300);
-              }, 700);
             }
           };
 
-          // Give DOM 100ms in case tab switch renders sections
-          setTimeout(findAndFlyToSection, 120);
+          const targetNavBtn = document.getElementById("nav-tab-architecture");
+          if (targetNavBtn) {
+            navigateWithMascot(targetNavBtn, targetId ? findAndFlyToSection : undefined);
+          }
         }
       } else if (tabOrSection === "flml") {
         if (typeof window !== "undefined") {
@@ -743,7 +1054,7 @@ export default function GlobalLogiCopilot() {
           const rect = targetNavBtn ? targetNavBtn.getBoundingClientRect() : { left: 40, top: 40 };
 
           setBotState("flight");
-          setPosition({ x: Math.max(rect.left - 20, 20), y: Math.max(rect.top + 10, 20) });
+          moveMascotTo(Math.max(rect.left - 20, 20), Math.max(rect.top + 10, 20));
           triggerBubble("Clicking FLML… 🚀", 2200);
 
           setTimeout(() => {
@@ -776,6 +1087,7 @@ export default function GlobalLogiCopilot() {
     if (!query || isLoading) return;
 
     // Barge in
+    if (navigationActiveRef.current) cancelNavigation();
     stopSpeaking();
 
     const userMsg: ChatMessage = {
@@ -858,6 +1170,9 @@ export default function GlobalLogiCopilot() {
     }, 1100);
   };
 
+  const activeWalkGesture = isWalking && !isDragging && !isOpen && !isSpeaking && !navigationPhase
+    ? walkGesture : null;
+
   if (!isInitialized) return null;
 
   return (
@@ -869,31 +1184,37 @@ export default function GlobalLogiCopilot() {
         drag
         dragMomentum={false}
         dragElastic={0.1}
-        onDragStart={() => setIsDragging(true)}
-        onDragEnd={(_, info) => {
+        onDragStart={() => {
+          if (navigationActiveRef.current) cancelNavigation();
+          isWalkingRef.current = false;
+          setIsWalking(false);
+          stopMoveAnimations();
+          if (returnTimerRef.current) {
+            clearTimeout(returnTimerRef.current);
+            returnTimerRef.current = null;
+          }
+          setIsDragging(true);
+        }}
+        onDragEnd={() => {
           setTimeout(() => setIsDragging(false), 100);
           hasUserMovedRef.current = true; // User intentionally placed mascot here
-          setPosition({
-            x: Math.max(10, Math.min(window.innerWidth - 85, position.x + info.offset.x)),
-            y: Math.max(10, Math.min(window.innerHeight - 95, position.y + info.offset.y))
-          });
-        }}
-        animate={{
-          x: position.x,
-          y: position.y,
-          transition: { type: "spring", stiffness: 120, damping: 18 }
+          const clampedX = Math.max(10, Math.min(window.innerWidth - 106, mascotX.get()));
+          const clampedY = Math.max(10, Math.min(window.innerHeight - 114, mascotY.get()));
+          mascotX.set(clampedX);
+          mascotY.set(clampedY);
+          idealPositionRef.current = { x: clampedX, y: clampedY };
         }}
         className="fixed top-0 left-0 z-[100] cursor-grab active:cursor-grabbing select-none"
-        style={{ touchAction: "none" }}
+        style={{ x: mascotX, y: mascotY, touchAction: "none" }}
       >
         {/* Holographic Speech Bubble that travels directly with Logi */}
         <AnimatePresence>
-          {showSpeechBubble && (
+          {showSpeechBubble && !navigationPhase && (
             <motion.div
               initial={{ opacity: 0, y: 10, scale: 0.85 }}
               animate={{ opacity: 1, y: 0, scale: 1 }}
               exit={{ opacity: 0, y: 6, scale: 0.9 }}
-              className="absolute bottom-[92px] right-[-40px] w-[260px] max-w-[85vw] bg-slate-950/95 border border-cyan-400/50 text-white text-[11px] p-3 rounded-2xl rounded-br-sm shadow-[0_10px_35px_rgba(6,182,212,0.3)] backdrop-blur-xl pointer-events-auto"
+              className="absolute bottom-[116px] right-0 w-[260px] max-w-[85vw] bg-slate-950/95 border border-cyan-400/50 text-white text-[11px] p-3 rounded-2xl rounded-br-sm shadow-[0_10px_35px_rgba(6,182,212,0.3)] backdrop-blur-xl pointer-events-auto"
             >
               <div className="flex items-center justify-between text-[8px] font-mono text-cyan-400 uppercase font-black mb-1">
                 <span className="flex items-center gap-1.5">
@@ -925,26 +1246,30 @@ export default function GlobalLogiCopilot() {
           )}
         </AnimatePresence>
 
-        {/* The Animated Mascot Vector */}
-        <div
+        {/* Byte opens the existing Logi assistant. */}
+        <button
+          type="button"
+          aria-label={isOpen ? "Close Logi assistant" : "Open Logi assistant"}
+          aria-expanded={isOpen}
           ref={mascotRef}
           onClick={(e) => {
             e.stopPropagation();
             if (!isDragging) {
+              if (navigationActiveRef.current) cancelNavigation();
               setIsOpen((prev) => {
                 const nextOpen = !prev;
                 if (!nextOpen) {
                   // Closing:
                   setBotState("happy");
                   if (!hasUserMovedRef.current) {
-                    flyMascotTo(window.innerWidth - 120, Math.max(window.innerHeight - 150, 20));
+                    flyMascotTo(window.innerWidth - 120, Math.max(window.innerHeight - 180, 20));
                   }
                   setTimeout(() => setBotState("idle"), 1200);
                 } else {
                   // Opening:
                   setBotState("wave");
                   if (!hasUserMovedRef.current) {
-                    flyMascotTo(window.innerWidth - 100, Math.max(40, window.innerHeight - 380));
+                    flyMascotTo(window.innerWidth - 120, Math.max(40, window.innerHeight - 380), "wave");
                   }
                   setTimeout(() => setBotState("idle"), 1600);
                 }
@@ -952,182 +1277,52 @@ export default function GlobalLogiCopilot() {
               });
             }
           }}
-          className="relative w-20 h-20 group filter drop-shadow-[0_8px_25px_rgba(6,182,212,0.45)] cursor-pointer"
+          className="relative block w-[120px] h-[130px] rounded-xl focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-cyan-400 drop-shadow-[0_8px_16px_rgba(6,182,212,0.25)] cursor-pointer"
         >
-          {/* SVG Mascot Character with Arms, Headlight, Floating Animation & Tapping Hand */}
-          <svg viewBox="0 0 72 80" className="w-full h-full overflow-visible relative z-10 transition-transform group-hover:scale-105">
-            <defs>
-              <linearGradient id="copilotHead" x1="0" y1="0" x2="0" y2="1">
-                <stop offset="0" stopColor="#FFFFFF" />
-                <stop offset="1" stopColor="#DCE4F7" />
-              </linearGradient>
-              <filter id="copilotGlow" x="-50%" y="-50%" width="200%" height="200%">
-                <feGaussianBlur in="SourceGraphic" stdDeviation="3.5" result="blur" />
-                <feMerge>
-                  <feMergeNode in="blur" />
-                  <feMergeNode in="SourceGraphic" />
-                </feMerge>
-              </filter>
-            </defs>
-
-            {/* Ground / Air Shadow with Scale Animation */}
-            <ellipse 
-              cx="36" 
-              cy="77" 
-              rx="16" 
-              ry="3" 
-              fill="#000" 
-              opacity="0.35" 
-              style={{
-                transformOrigin: "36px 77px",
-                animation: "copilotShadow 3.2s ease-in-out infinite"
-              }}
-            />
-
-            {/* Whole Robot Body with Floating/Bobbing Animation */}
-            <g 
-              style={{
-                transformOrigin: "36px 60px",
-                animation: botState === "flight" || botState === "move" || botState === "tap" ? "none" : "copilotBob 3.2s ease-in-out infinite",
-                transform: botState === "flight" || botState === "move" ? "rotate(-8deg)" : botState === "tap" ? "rotate(-8deg) scale(0.92)" : undefined,
-                transition: "transform 0.25s ease"
-              }}
-            >
-              {/* Antenna Stem */}
-              <line x1="36" y1="5" x2="36" y2="13" stroke="#C9D3EC" strokeWidth="2.6" strokeLinecap="round" />
-
-              {/* Antenna Light Bulb with Glowing Filter and Pulse */}
-              <circle
-                cx="36"
-                cy="5"
-                r="4.5"
-                fill={isListening ? "#FF4D4D" : botState === "speaking" ? "#22D3EE" : "#FFB02E"}
-                filter="url(#copilotGlow)"
-                style={{
-                  animation: "copilotLightPulse 2s ease-in-out infinite"
-                }}
-              />
-
-              {/* Ears */}
-              <circle cx="8" cy="32" r="5.5" fill="#8FB1FF" />
-              <circle cx="64" cy="32" r="5.5" fill="#8FB1FF" />
-
-              {/* Head Shell */}
-              <rect x="8" y="12" width="56" height="42" rx="21" fill="url(#copilotHead)" />
-
-              {/* Face Screen */}
-              <rect x="14" y="19" width="44" height="28" rx="14" fill="#0D1430" />
-              
-              {/* Animated Eyes / Happy Eyes */}
-              {botState === "happy" ? (
-                <g fill="none" stroke="#7CF3FF" strokeWidth="3" strokeLinecap="round" filter="url(#copilotGlow)">
-                  <path d="M22 33 q5 -6 10 0" />
-                  <path d="M40 33 q5 -6 10 0" />
-                </g>
-              ) : (
-                <g fill="#7CF3FF" filter="url(#copilotGlow)">
-                  <ellipse 
-                    cx="27" 
-                    cy="31.5" 
-                    rx="5" 
-                    ry="6" 
-                    style={{
-                      transformOrigin: "27px 31.5px",
-                      animation: "copilotBlink 4.6s infinite"
-                    }}
-                  />
-                  <ellipse 
-                    cx="45" 
-                    cy="31.5" 
-                    rx="5" 
-                    ry="6" 
-                    style={{
-                      transformOrigin: "45px 31.5px",
-                      animation: "copilotBlink 4.6s infinite"
-                    }}
-                  />
-                  <circle cx="29" cy="29" r="1.8" fill="#fff" />
-                  <circle cx="47" cy="29" r="1.8" fill="#fff" />
-                </g>
-              )}
-              
-              {/* Cheeks / Blush */}
-              <ellipse cx="19.5" cy="39" rx="3.2" ry="2" fill="#FF8FA3" opacity="0.75" />
-              <ellipse cx="52.5" cy="39" rx="3.2" ry="2" fill="#FF8FA3" opacity="0.75" />
-
-              {/* Smile Mouth */}
-              <path d="M32.5 39.5 q3.5 3 7 0" fill="none" stroke="#7CF3FF" strokeWidth="2" strokeLinecap="round" />
-
-              {/* Left Arm (Waves when greeting/clicked) */}
-              <path 
-                d="M22 61 q-8 2 -9 9" 
-                fill="none" 
-                stroke="#DCE4F7" 
-                strokeWidth="5.5" 
-                strokeLinecap="round"
-                style={{
-                  transformOrigin: "22px 60px",
-                  animation: botState === "wave" ? "copilotWave 0.5s ease-in-out 3" : "none"
-                }}
-              />
-
-              {/* Body */}
-              <rect x="21" y="54" width="30" height="18" rx="9" fill="url(#copilotHead)" />
-
-              {/* Beating Heart on Chest */}
-              <path 
-                d="M36 67.5 c-3.5-2.4-5-4-5-6 a2.5 2.5 0 0 1 5-1 a2.5 2.5 0 0 1 5 1 c0 2-1.5 3.6-5 6z" 
-                fill="#FF6B8A" 
-                style={{
-                  transformOrigin: "36px 63px",
-                  animation: "copilotBeat 1.2s ease-in-out infinite"
-                }}
-              />
-
-              {/* Right Arm & Pointing/Tapping Finger */}
-              <g 
-                style={{
-                  transformOrigin: "50px 60px",
-                  transform: botState === "tap" ? "rotate(14deg)" : botState === "move" || botState === "flight" ? "rotate(-10deg)" : "rotate(0deg)",
-                  transition: "transform 0.22s ease-out"
-                }}
-              >
-                <path d="M50 61 q7 -3 8 -11" fill="none" stroke="#DCE4F7" strokeWidth="5.5" strokeLinecap="round" />
-                <circle cx="58" cy="47" r="3.8" fill="#F4F7FF" />
-              </g>
-            </g>
-          </svg>
-
-          {/* Embedded Custom Keyframe Animations */}
-          <style dangerouslySetInnerHTML={{ __html: `
-            @keyframes copilotBob {
-              0%, 100% { transform: translateY(0); }
-              50% { transform: translateY(-7px); }
+          <motion.span
+            className="block w-full"
+            data-walk-gesture={activeWalkGesture || "none"}
+            style={{ transformOrigin: "50% 60%" }}
+            animate={activeWalkGesture === "backflip" ? {
+              y: [0, 4, -66, -72, -14, 0],
+              rotate: [0, 0, 100, 285, 360, 360],
+              scaleX: [1, 1.08, 0.84, 0.84, 1.06, 1],
+              scaleY: [1, 0.82, 0.9, 0.9, 0.9, 1],
+            } : { y: 0, rotate: 0, scaleX: 1, scaleY: 1 }}
+            transition={activeWalkGesture === "backflip"
+              ? { duration: 1.1, times: [0, 0.12, 0.38, 0.65, 0.9, 1], ease: "easeInOut" }
+              : { duration: 0 }}
+          >
+          <ByteSprite
+            speechBeat={speechBeat}
+            pose={
+              navigationPhase === "moving" ? (walkDirection === -1 ? "movingLeft" : "moving")
+                : navigationPhase === "pointing" || navigationPhase === "tapping" ? "pointing"
+                  : navigationPhase === "celebrating" ? "happy"
+                    : isDragging || botState === "flight" ? "moving"
+                      : isSpeaking ? "speaking"
+                        : activeWalkGesture === "backflip" ? "backflipping"
+                          : activeWalkGesture === "wave" ? "waving"
+                        : isWalking || botState === "move" ? (walkDirection === -1 ? "movingLeft" : "moving")
+                          : isLoading ? "thinking"
+                            : isListening || botState === "listen" ? "listening"
+                              : botState === "wave" ? "waving"
+                                : botState === "happy" ? "happy"
+                                  : botState === "tap" ? "review"
+                                    : "idle"
             }
-            @keyframes copilotShadow {
-              0%, 100% { transform: scaleX(1); opacity: 0.35; }
-              50% { transform: scaleX(0.78); opacity: 0.2; }
-            }
-            @keyframes copilotLightPulse {
-              0%, 100% { opacity: 1; filter: drop-shadow(0 0 5px rgba(255, 176, 46, 0.95)); }
-              50% { opacity: 0.6; filter: drop-shadow(0 0 2px rgba(255, 176, 46, 0.4)); }
-            }
-            @keyframes copilotBlink {
-              0%, 92%, 100% { transform: scaleY(1); }
-              95% { transform: scaleY(0.08); }
-            }
-            @keyframes copilotBeat {
-              0%, 100% { transform: scale(1); }
-              15%, 45% { transform: scale(1.18); }
-              30% { transform: scale(0.95); }
-            }
-            @keyframes copilotWave {
-              0%, 100% { transform: rotate(0deg); }
-              50% { transform: rotate(38deg); }
-            }
-          ` }} />
-        </div>
+          />
+          </motion.span>
+        </button>
       </motion.div>
+
+      {navigationPhase === "tapping" && (
+        <span
+          aria-hidden="true"
+          className="fixed z-[101] pointer-events-none h-7 w-7 rounded-full border-2 border-cyan-300 bg-cyan-300/20 motion-safe:animate-ping"
+          style={{ left: tapPoint.x - 14, top: tapPoint.y - 14 }}
+        />
+      )}
 
       {/* ------------------------------------------------------------- */}
       {/* 2. FULL INTERACTION & AUDIO CONTROL SCREEN (OPENS ON TAP)      */}
@@ -1140,11 +1335,10 @@ export default function GlobalLogiCopilot() {
             animate={{ opacity: 1, scale: 1, y: 0 }}
             exit={{ opacity: 0, scale: 0.92, y: 20 }}
             transition={{ duration: 0.22 }}
-            className={`fixed inset-4 sm:inset-auto sm:bottom-10 sm:right-10 transition-all duration-300 ${
-              isExpandedHistory 
-                ? "w-auto sm:w-[440px] h-auto sm:h-[600px] max-h-[88vh]" 
-                : "w-auto sm:w-[380px] h-auto sm:h-[310px]"
-            } bg-[#080D18]/95 border border-cyan-500/40 rounded-3xl shadow-[0_20px_60px_rgba(0,0,0,0.85)] backdrop-blur-2xl z-[90] flex flex-col overflow-hidden font-sans select-none`}
+            className={`fixed inset-4 sm:inset-auto sm:bottom-10 sm:right-10 transition-all duration-300 ${isExpandedHistory
+              ? "w-auto sm:w-[440px] h-auto sm:h-[600px] max-h-[88vh]"
+              : "w-auto sm:w-[380px] h-auto sm:h-[310px]"
+              } bg-[#080D18]/95 border border-cyan-500/40 rounded-3xl shadow-[0_20px_60px_rgba(0,0,0,0.85)] backdrop-blur-2xl z-[90] flex flex-col overflow-hidden font-sans select-none`}
           >
             {/* Minimal Header with First Logic Meta Lab Logo */}
             <div className="p-3 px-4 bg-slate-900/90 border-b border-white/10 flex items-center justify-between shrink-0">
@@ -1170,11 +1364,10 @@ export default function GlobalLogiCopilot() {
                 {/* Toggle Expand / Shrink Size button */}
                 <button
                   onClick={() => setIsExpandedHistory(!isExpandedHistory)}
-                  className={`p-1.5 rounded-lg border transition-all ${
-                    isExpandedHistory
-                      ? "bg-cyan-500/20 border-cyan-400 text-cyan-300"
-                      : "bg-slate-800/80 border-white/10 text-slate-400 hover:text-white"
-                  }`}
+                  className={`p-1.5 rounded-lg border transition-all ${isExpandedHistory
+                    ? "bg-cyan-500/20 border-cyan-400 text-cyan-300"
+                    : "bg-slate-800/80 border-white/10 text-slate-400 hover:text-white"
+                    }`}
                   title={isExpandedHistory ? "Shrink view" : "Expand view"}
                 >
                   {isExpandedHistory ? (
@@ -1190,11 +1383,10 @@ export default function GlobalLogiCopilot() {
                     stopSpeaking();
                     setIsVoiceMuted(!isVoiceMuted);
                   }}
-                  className={`p-1.5 rounded-lg border transition-all ${
-                    isVoiceMuted
-                      ? "bg-red-500/20 border-red-500/40 text-red-400"
-                      : "bg-cyan-500/20 border-cyan-500/40 text-cyan-300"
-                  }`}
+                  className={`p-1.5 rounded-lg border transition-all ${isVoiceMuted
+                    ? "bg-red-500/20 border-red-500/40 text-red-400"
+                    : "bg-cyan-500/20 border-cyan-500/40 text-cyan-300"
+                    }`}
                   title={isVoiceMuted ? "Unmute Voice" : "Mute Voice"}
                 >
                   {isVoiceMuted ? <VolumeX className="w-3.5 h-3.5" /> : <Volume2 className="w-3.5 h-3.5" />}
@@ -1203,11 +1395,10 @@ export default function GlobalLogiCopilot() {
                 {/* Mic Toggle */}
                 <button
                   onClick={toggleListening}
-                  className={`p-1.5 rounded-lg border transition-all ${
-                    isListening
-                      ? "bg-red-500 border-red-300 text-white animate-pulse"
-                      : "bg-slate-800 border-white/15 text-slate-300 hover:text-cyan-400"
-                  }`}
+                  className={`p-1.5 rounded-lg border transition-all ${isListening
+                    ? "bg-red-500 border-red-300 text-white animate-pulse"
+                    : "bg-slate-800 border-white/15 text-slate-300 hover:text-cyan-400"
+                    }`}
                   title={isListening ? "Listening... click to stop" : "Speak"}
                 >
                   {isListening ? <Mic className="w-3.5 h-3.5" /> : <MicOff className="w-3.5 h-3.5" />}
@@ -1260,11 +1451,10 @@ export default function GlobalLogiCopilot() {
                 return (
                   <div key={m.id} className={`flex flex-col ${isUser ? "items-end" : "items-start"}`}>
                     <div
-                      className={`max-w-[88%] text-[10.5px] p-3 rounded-2xl leading-relaxed ${
-                        isUser
-                          ? "bg-gradient-to-r from-cyan-600 to-blue-600 text-white rounded-tr-none shadow-md"
-                          : "bg-slate-900/90 border border-cyan-500/25 text-slate-200 rounded-tl-none shadow-lg"
-                      }`}
+                      className={`max-w-[88%] text-[10.5px] p-3 rounded-2xl leading-relaxed ${isUser
+                        ? "bg-gradient-to-r from-cyan-600 to-blue-600 text-white rounded-tr-none shadow-md"
+                        : "bg-slate-900/90 border border-cyan-500/25 text-slate-200 rounded-tl-none shadow-lg"
+                        }`}
                     >
                       {/* Message Content with proper bold formatting */}
                       {renderFormattedMessage(m.content)}
