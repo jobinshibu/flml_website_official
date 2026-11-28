@@ -1,3 +1,4 @@
+import { createStudioDemos } from "./studio-demos.js";
 /* App studio + design-system demo. No dependencies. Each block starts only if its markup exists. */
 (()=>{
 const $=(s,r=document)=>r.querySelector(s),$$=(s,r=document)=>[...r.querySelectorAll(s)];
@@ -10,7 +11,8 @@ const sleep=t=>new Promise(r=>setTimeout(r,RM?0:t));
    every tab a real screen, driven by a voice-controlled robot
    ===================================================================== */
 const ST=$('#studio');
-if(ST){
+if(ST&&!ST.dataset.studioBound){
+ST.dataset.studioBound='true';
 let UID=0;const uid=()=>'sv'+(++UID);
 const FD={serif:"system-ui,-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif",geo:"system-ui,-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif",sans:"system-ui,-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif",round:"system-ui,-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif"};
 /* ---------- illustrations (inline SVG, no image downloads) ---------- */
@@ -96,6 +98,8 @@ const TH={
   tabs:['Dashboard','Orders','Stock','Account'],browse:'Purchase orders',act:{t:'Stock levels',rows:[['TMT steel 12 mm','62% · reorder at 40%','Healthy','ok'],['Cement OPC 53','18% · reorder now','Low','bad'],['Electrical wire 2.5 mm','44% · on order','Incoming','mut']]},
   prof:{tier:'Head of Operations',stats:[['₹1.84Cr','Revenue'],['126','Orders'],['98%','On-time']],rows:['Team & roles','Approval rules','Export reports']}},
 };
+const extra=createStudioDemos({esc,onChange:()=>render(0)});
+Object.assign(TH,extra.themes);
 const ICONS=['<path d="M4 11l8-7 8 7v9a1 1 0 0 1-1 1h-5v-6h-4v6H5a1 1 0 0 1-1-1z"/>','<circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.5 4.5"/>','<path d="M6 4h12v17l-6-4-6 4z"/>','<circle cx="12" cy="8" r="4"/><path d="M4 21c1.5-4.5 4.5-6 8-6s6.5 1.5 8 6"/>'];
 const ico=i=>`<svg viewBox="0 0 24 24" aria-hidden="true">${ICONS[i]}</svg>`;
 const HEART='<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20s-7-4.4-7-10a4 4 0 0 1 7-2.6A4 4 0 0 1 19 10c0 5.6-7 10-7 10z"/></svg>';
@@ -153,15 +157,15 @@ function fit(){
     }
   }
 function render(anim){vars();const t=T();dev.className='st-dev plat-'+s.plat;
- if(urlEl)urlEl.textContent=t.url+({home:'',browse:'/explore',act:'/'+t.tabs[2].toLowerCase(),prof:'/account',detail:'/book',done:'/confirmed'}[s.view]);
+ if(urlEl)urlEl.textContent=t.url+({home:'',browse:'/explore',act:'/'+(t.tabs[2]||'activity').toLowerCase(),prof:'/account',detail:'/book',done:'/confirmed'}[s.view]);
  if(winT)winT.textContent=t.name;
- app.innerHTML=`<div class="a-root"><div class="a a-${s.view}${anim?' a-in':''}">${VIEWS[s.view]()}</div></div>`;fit();clearTimeout(fit.t);fit.t=setTimeout(()=>{fit();dock()},480);
+ app.innerHTML=`<div class="a-root"><div class="a a-${s.view}${anim?' a-in':''}">${extra.has(s.theme)?extra.render(s.theme):VIEWS[s.view]()}</div></div>`;fit();clearTimeout(fit.t);fit.t=setTimeout(()=>{fit();dock()},480);
  $$('[data-theme-pick]',ST).forEach(b=>b.setAttribute('aria-pressed',b.dataset.themePick===s.theme));
  $$('[data-plat-pick]',ST).forEach(b=>b.setAttribute('aria-pressed',b.dataset.platPick===s.plat));
  const mb=$('#stMode',ST);if(mb){mb.setAttribute('aria-pressed',dark());mb.querySelector('span').textContent=dark()?'Dark':'Light'}
  const nm=$('#stName',ST);if(nm)nm.textContent=`${t.name} · ${t.ind}`;
  requestAnimationFrame(dock)}
-app.addEventListener('click',e=>{const b=e.target.closest('button');if(!b)return;const a=b.dataset.act;
+app.addEventListener('click',e=>{const b=e.target.closest('button');if(!b)return;if(extra.has(s.theme)&&extra.handle(s.theme,b))return;const a=b.dataset.act;
  if(b.dataset.tab!=null){s.tab=+b.dataset.tab;s.view=TABV[s.tab];render(1);return}
  if(a==='hero'){s.item=0;s.opt=Math.min(T().opts.length-1,s.theme==='vita'||s.theme==='aurum'||s.theme==='nova'?2:0);s.view='detail';render(1)}
  else if(a==='item'){s.item=+b.dataset.i;s.opt=0;s.view='detail';render(1)}
@@ -178,60 +182,84 @@ ST.addEventListener('click',e=>{const b=e.target.closest('[data-theme-pick],[dat
 
 /* ---------------- robot ---------------- */
 const bot=$('#stBot',ST),bub=$('#stBub',ST),mic=$('#stMic',ST),inp=$('#stIn',ST),form=$('#stForm',ST),note=$('#stNote',ST);
-let busy=false;const queue=[];
-const FX=58,FY=47; // fingertip position inside the 72x80 robot
-function place(x,y,slow){bot.style.transitionDuration=RM?'0ms':(slow?'780ms':'0ms');bot.style.transform=`translate(${x}px,${y}px)`}
+let busy=false,commandEpoch=0;const queue=[];
+let botX=0;
+function place(x,y,slow){bot.dataset.direction=x<botX?'left':'right';botX=x;bot.style.transitionDuration=RM?'0ms':(slow?'780ms':'0ms');bot.style.transform=`translate(${x}px,${y}px)`}
 function dock(){if(busy)return;const sr=ST.getBoundingClientRect(),fr=dev.getBoundingClientRect();const wide=innerWidth>760;
- place(wide?fr.right-sr.left-22:fr.right-sr.left-64,fr.bottom-sr.top-(wide?118:86),true)}
+ place(Math.max(0,Math.min(sr.width-bot.offsetWidth,fr.right-sr.left-bot.offsetWidth*.35)),fr.bottom-sr.top-bot.offsetHeight-(wide?24:6),true)}
 function setBot(st){bot.dataset.state=st}
 function bubble(t,ms){bub.textContent=t;bub.hidden=!t;clearTimeout(bubble.t);if(ms)bubble.t=setTimeout(()=>{bub.hidden=true},ms)}
 let speakOn=false;
-function talk(t){if(!speakOn||!('speechSynthesis' in window))return;try{speechSynthesis.cancel();const u=new SpeechSynthesisUtterance(t);u.rate=1.05;u.pitch=1.3;u.lang='en-IN';speechSynthesis.speak(u)}catch(e){}}
-async function tap(el,label){const sr=ST.getBoundingClientRect();
- const body=el.closest('.a-body,.a-cats');if(body){const br=body.getBoundingClientRect(),er=el.getBoundingClientRect();
+let speechRun=0;
+function talk(t){if(!speakOn||!('speechSynthesis' in window))return;const run=++speechRun;bot.dataset.speaking='false';try{speechSynthesis.cancel();const u=new SpeechSynthesisUtterance(t);u.rate=1.05;u.pitch=1.3;u.lang='en-IN';const mouth=on=>{if(run===speechRun)bot.dataset.speaking=String(on)};u.onstart=u.onresume=()=>mouth(true);u.onpause=u.onend=u.onerror=()=>mouth(false);speechSynthesis.speak(u)}catch(e){bot.dataset.speaking='false'}}
+async function tap(el,label,epoch){const sr=ST.getBoundingClientRect();
+ const body=el.closest('.a-body,.a-cats,.x-content');if(body){const br=body.getBoundingClientRect(),er=el.getBoundingClientRect();
   if(body.classList.contains('a-cats')){if(er.left<br.left||er.right>br.right){body.scrollTo({left:body.scrollLeft+(er.left-br.left)-20,behavior:RM?'auto':'smooth'});await sleep(350)}}
   else if(er.top<br.top||er.bottom>br.bottom){body.scrollTo({top:body.scrollTop+(er.top-br.top)-br.height/3,behavior:RM?'auto':'smooth'});await sleep(380)}}
+ if(epoch!==commandEpoch)return;
  const r=el.getBoundingClientRect();const cx=r.left-sr.left+Math.min(r.width*.5,r.width-14),cy=r.top-sr.top+r.height*.55;
- setBot('move');bubble('Tapping “'+label+'”');place(cx-FX,cy-FY,true);await sleep(820);
+ setBot('move');bubble('Tapping “'+label+'”');place(cx-bot.offsetWidth*.76,cy-bot.offsetHeight*.10,true);await sleep(820);
+ if(epoch!==commandEpoch)return;
  setBot('tap');const rp=document.createElement('span');rp.className='st-ripple';el.appendChild(rp);setTimeout(()=>rp.remove(),700);await sleep(180);
- el.click();await sleep(380);setBot('happy')}
+ if(epoch!==commandEpoch)return;
+ el.click();await sleep(380);if(epoch===commandEpoch)setBot('happy')}
 const STOP=new Set('click tap press hit push the a an on button please select choose open pick go to for me can you could will it this that i want would like show option item kindly and then logi robot hey ok okay screen page'.split(' '));
 const tok=x=>(x.toLowerCase().replace(/[’']/g,'').match(/[a-z]+|\d+/g)||[]);
 const PRIMARY=/\b(book|booking|order|buy|pay|confirm|checkout|purchase|reserve|approve|submit|shop|review|place|bag|cart|proceed)\b/;
 function visible(el){const r=el.getBoundingClientRect();return r.width>0&&r.height>0}
 function bestMatch(q){const Q=tok(q).filter(w=>!STOP.has(w));if(!Q.length)return null;
- let best=null,bs=0;for(const el of $$('button',app)){if(!visible(el))continue;const L=tok((el.dataset.say||'')+' '+el.textContent);let sc=0;
+ let best=null,bs=0;for(const el of $$('button',app)){if(!visible(el))continue;const L=tok((el.getAttribute('aria-label')||'')+' '+(el.dataset.say||'')+' '+el.textContent);let sc=0;
   for(const w of Q){if(L.includes(w))sc+=1;else if(w.length>=3&&L.some(l=>l.length>=3&&(l.startsWith(w)||w.startsWith(l))))sc+=.7}
   if(sc>0&&Q.every(w=>L.includes(w)))sc+=.5;if(el.hasAttribute('data-primary'))sc+=.05;if(el.classList.contains('a-tab'))sc+=.02;
   if(sc>bs){bs=sc;best=el}}
  if(bs>=1)return best;
  if(PRIMARY.test(Q.join(' '))){const p=$('[data-primary]',app);if(p)return p}
  return bs>=.7?best:null}
-const THK=[['aurum',/\b(luxury|hotel|resort|villa|aurum|stays?)\b/],['vita',/\b(health|healthcare|doctor|doctors|clinic|medical|hospital|vita|physio)\b/],['nova',/\b(fintech|finance|bank|banking|wallet|nova|money)\b/],['bloom',/\b(food|restaurant|delivery|kitchen|bloom|biryani)\b/],['maison',/\b(fashion|clothing|clothes|boutique|maison|ecommerce|commerce|store|shopping)\b/],['atlas',/\b(erp|enterprise|dashboard|business|atlas|admin|corporate)\b/]];
+const THK=[['taxi',/\b(taxi|cabco|cab booking|ride hailing)\b/],['school',/\b(school|schosys|student management)\b/],['calling',/\b(calling|voice call|video call|cooltalk|cool talk|relaxcall|relax call)\b/],['aurum',/\b(luxury|hotel|resort|villa|aurum|stays?)\b/],['vita',/\b(health|healthcare|doctor|doctors|clinic|medical|hospital|vita|physio)\b/],['nova',/\b(fintech|finance|bank|banking|wallet|nova|money)\b/],['bloom',/\b(food|restaurant|delivery|kitchen|bloom|biryani)\b/],['maison',/\b(fashion|clothing|clothes|boutique|maison|ecommerce|commerce|store|shopping)\b/],['atlas',/\b(erp|enterprise|dashboard|business|atlas|admin|corporate)\b/]];
 const PK=[['ios',/\b(ios|iphone|apple|ipad)\b/],['android',/\b(android|samsung|pixel)\b/],['web',/\b(web|website|browser|site)\b/],['desktop',/\b(desktop|windows|mac|macos|computer|laptop|pc)\b/]];
 function plan(raw){const q=raw.toLowerCase();
+ if(s.theme==='school'){const m=q.match(/\bmark (aarav|diya|ishan|meera) (present|absent)\b/);if(m){const name=m[1][0].toUpperCase()+m[1].slice(1),label='Mark '+name+' '+m[2],el=$('[aria-label="'+label+'"]',app);return el?{el,label}:{msg:name+' is already '+m[2]+'.'}}}
+
  for(const [p,re] of PK)if(re.test(q)&&p!==s.plat&&/\b(switch|show|change|view|open|on|to|as|in|make|use|platform|version|app)\b|^\s*\w+\s*$/.test(q)){const el=$(`[data-plat-pick="${p}"]`,ST);return {el,label:el.textContent.trim()}}
  if(/\b(dark|night)\b/.test(q)&&!dark())return {el:$('#stMode',ST),label:'Dark mode'};
  if(/\b(light|bright|day)\b/.test(q)&&dark())return {el:$('#stMode',ST),label:'Light mode'};
- for(const [k,re] of THK)if(re.test(q)){if(k!==s.theme){const el=$(`[data-theme-pick="${k}"]`,ST);return {el,label:TH[k].ind}}if(!bestMatch(q))return {msg:'This is the '+TH[k].ind.toLowerCase()+' style.'}}
+ for(const [k,re] of THK)if(re.test(q)){if(k!==s.theme){const el=$(`[data-theme-pick="${k}"]`,ST);return el?{el,label:TH[k].ind}:{theme:k,label:TH[k].ind}}if(!bestMatch(q))return {msg:'This is the '+TH[k].ind.toLowerCase()+' style.'}}
  if(/\b(back|previous|return)\b/.test(q)||(/\bhome\b/.test(q)&&s.view!=='home')){const el=$('[data-act="back"],[data-act="home"]',app)||$('.a-tab[data-tab="0"]',app);if(el&&s.view!=='home')return {el,label:el.dataset.say||'Back'};return {msg:'We are already on the home screen.'}}
  if(/\b(profile|account|settings|explore|search)\b/.test(q)||T().tabs.some(n=>new RegExp('\\b'+n.toLowerCase()+'\\b').test(q))){if(!$('.a-tabs',app)){const h=$('[data-act="back"],[data-act="home"]',app);if(h)return {el:h,label:'Back',again:true}}if(/\b(profile|account|settings)\b/.test(q)){const el=$('.a-tab[data-tab="3"]',app);if(el)return {el,label:T().tabs[3]}}}
- if(/\b(scroll|down|up)\b/.test(q)&&!PRIMARY.test(q)){const b=$('.a-body',app);if(b){b.scrollBy({top:/\bup\b/.test(q)?-180:180,behavior:'smooth'});return {msg:'Scrolling.'}}}
+ if(/\b(scroll|down|up)\b/.test(q)&&!PRIMARY.test(q)){const b=$('.a-body,.x-content',app);if(b){b.scrollBy({top:/\bup\b/.test(q)?-180:180,behavior:'smooth'});return {msg:'Scrolling.'}}}
  const el=bestMatch(q);if(el)return {el,label:(el.dataset.say||el.textContent).replace(/ tab$/,'').trim()};
  return null}
 const VERBS=new Set('show switch change open turn go book order pay pick select choose confirm place add tap click press scroll dark light approve review shop submit buy reserve'.split(' '));
 function splitCmds(raw){const out=[];for(const chunk of raw.split(/\s*(?:[,.;!?]|\band then\b|\bafter that\b|\bthen\b|\band\b|\balso\b)\s*/i)){const w=chunk.trim().split(/\s+/).filter(Boolean);let cur=[];
   w.forEach((x,i)=>{const lx=x.toLowerCase();if(cur.length&&VERBS.has(lx)&&!VERBS.has(w[i-1].toLowerCase())&&!(lx==='light'||lx==='dark')||(cur.length&&(lx==='dark'||lx==='light')&&!/^(to|in|on)$/i.test(w[i-1])&&!VERBS.has(w[i-1].toLowerCase()))){out.push(cur.join(' '));cur=[]}cur.push(x)});
   if(cur.length)out.push(cur.join(' '))}return out.filter(Boolean)}
-async function run(raw,o={}){raw=(raw||'').trim();if(!raw)return;if(busy){queue.push([raw,o]);return}busy=true;speakOn=!!o.voice;
+// Check the whole request before splitting: "do not book" must never become "book".
+function isNegatedStudioCommand(raw){return /\b(?:no|not|never|dont|don['’]t|do\s+not|cancel|stop|avoid|without|shouldn['’]?t|mustn['’]?t)\b/i.test(raw)}
+async function run(raw,o={}){raw=(raw||'').trim();if(!raw)return;hasUserCommand=true;
+ if(isNegatedStudioCommand(raw)){commandEpoch++;queue.length=0;busy=false;speakOn=!!o.voice;setBot('idle');dock();bubble('I won’t run that command. Tell me only the actions you want me to take.',4200);talk('I will not run that command.');return}
+ if(busy){queue.push([raw,o]);return}busy=true;speakOn=!!o.voice;const epoch=++commandEpoch;
  const parts=splitCmds(raw);let did=0;
- for(const p of parts){let pl=plan(p);if(!pl&&o.alts&&parts.length===1)for(const a of o.alts){pl=plan(a);if(pl)break}
+ for(const p of parts){if(epoch!==commandEpoch)return;let pl=plan(p);if(!pl&&o.alts&&parts.length===1)for(const a of o.alts){if(isNegatedStudioCommand(a))continue;pl=plan(a);if(pl)break}
   if(!pl){bubble('Oh sorry… I am limited to the UI/UX section.',3600);talk('Oh sorry. I am limited to the U I, U X section.');setBot('confused');await sleep(1300);continue}
+  if(pl.theme){s.theme=pl.theme;s.mode=null;s.view='home';s.tab=0;s.cat=0;extra.reset(pl.theme);render(1);bubble('Opening '+pl.label+' demo',2200);setBot('happy');did++;await sleep(260);continue}
   if(pl.msg){bubble(pl.msg,2200);await sleep(600);continue}
-  await tap(pl.el,pl.label);did++;await sleep(260);if(pl.again){const p2=plan(p);if(p2&&p2.el&&!p2.again){await tap(p2.el,p2.label);did++;await sleep(260)}}}
+  await tap(pl.el,pl.label,epoch);if(epoch!==commandEpoch)return;did++;await sleep(260);if(epoch!==commandEpoch)return;if(pl.again){const p2=plan(p);if(p2&&p2.el&&!p2.again){await tap(p2.el,p2.label,epoch);if(epoch!==commandEpoch)return;did++;await sleep(260)}}}
+ if(epoch!==commandEpoch)return;
  if(did){bubble(did>1?'All done! ✨':'Done! ✨',1700);talk(did>1?'All done':'Done')}
- busy=false;if(queue.length){const [q,qo]=queue.shift();return run(q,qo)}setTimeout(()=>{if(!busy){setBot(session?'listen':'idle');if(session)bubble('Listening… next command?');dock()}},900)}
+ busy=false;if(queue.length){const [q,qo]=queue.shift();return run(q,qo)}setTimeout(()=>{if(epoch===commandEpoch&&!busy){setBot(session?'listen':'idle');if(session)bubble('Listening… next command?');dock()}},900)}
 form.addEventListener('submit',e=>{e.preventDefault();run(inp.value);inp.value=''});
+// Both the Studio form and the general assistant use the same command controller.
+let hasUserCommand=false;
+const onStudioCommand=e=>{if(ST.isConnected&&typeof e.detail==='string'){hasUserCommand=true;run(e.detail)}};
+const onStudioEnter=()=>{if(!busy){dock();setBot('wave');bubble('Ready! Ask me to try the app.',2400);setTimeout(()=>{if(!busy)setBot('idle')},1600)}};
+window.addEventListener('flml:studio_cmd',onStudioCommand);
+ST.addEventListener('flml:studio_enter',onStudioEnter);
+ST.addEventListener('flml:studio_dispose',()=>{
+ window.removeEventListener('flml:studio_cmd',onStudioCommand);
+ ST.removeEventListener('flml:studio_enter',onStudioEnter);
+ endSession();
+},{once:true});
+
 $$('[data-try]',ST).forEach(b=>b.addEventListener('click',()=>run(b.dataset.try)));
 const SR=window.SpeechRecognition||window.webkitSpeechRecognition;let rec=null,listening=false,session=false,idleT=0;
 if(!SR)mic.title='Voice needs Chrome, Edge or Safari. Type a command instead.';
@@ -253,15 +281,17 @@ mic.addEventListener('click',()=>{
 bot.addEventListener('click',()=>{if(!busy){setBot('wave');bubble(SR?'Hi, I’m Logi! Tap the mic and say “book now”.':'Hi, I’m Logi! Type “book now” below.',2800);setTimeout(()=>{if(!busy)setBot('idle')},1600)}});
 addEventListener('resize',()=>{clearTimeout(dock.t);dock.t=setTimeout(()=>{fit();dock()},150)});
 render(0);
+ST.dataset.logiReady='true';
 setTimeout(()=>{dock();setBot('wave');bubble('Hi, I’m Logi! Say “book now” and I’ll tap it.',4200);setTimeout(()=>{if(!busy)setBot('idle')},1800)},600);
-let auto=false;new IntersectionObserver((es,ob)=>{if(es[0].isIntersecting&&!auto){auto=true;ob.disconnect();setTimeout(()=>{if(!busy&&s.view==='home'&&!listening)run('book now')},2800)}},{threshold:.55}).observe(frame);
+let auto=false;new IntersectionObserver((es,ob)=>{if(es[0].isIntersecting&&!auto){auto=true;ob.disconnect();setTimeout(()=>{if(!hasUserCommand&&!busy&&s.view==='home'&&!listening)run('book now')},2800)}},{threshold:.55}).observe(frame);
 }
 
 /* =====================================================================
    DESIGN SYSTEM: brand, type, radius, density -> tokens + contrast checks
    ===================================================================== */
 const TK=$('#tok');
-if(TK){
+if(TK&&!TK.dataset.studioBound){
+TK.dataset.studioBound='true';
 const PAIRS={
   editorial:["'Playfair Display', Georgia, serif","'Inter', system-ui, sans-serif",'Playfair Display / Inter'],
   geometric:["'Syne', 'Inter', system-ui, sans-serif","'Inter', system-ui, sans-serif",'Syne / Inter'],

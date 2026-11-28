@@ -1,3 +1,4 @@
+import type { LeadSaveResult } from "./lead-submission";
 import { initializeApp, getApps, getApp } from "firebase/app";
 import { getFirestore, collection, addDoc, serverTimestamp } from "firebase/firestore";
 
@@ -30,23 +31,12 @@ export interface LeadData {
 
 /**
  * Saves a prospective client lead to Firebase Firestore ('leads' collection)
- * Falls back gracefully if Firebase is not yet configured.
+ * A missing configuration or failed write must never acknowledge a saved lead.
  */
-export async function saveLeadToFirestore(lead: LeadData) {
-  if (!db) {
-    console.warn("Firebase Firestore is not initialized. Saving lead locally...");
-    // Fallback: Store lead in localStorage if available on client
-    if (typeof window !== "undefined") {
-      const existing = JSON.parse(localStorage.getItem("flml_leads") || "[]");
-      existing.push({ ...lead, timestamp: new Date().toISOString() });
-      localStorage.setItem("flml_leads", JSON.stringify(existing));
-    }
-    return { success: true, mode: "local" };
-  }
-
+export async function saveLeadToFirestore(lead: LeadData): Promise<LeadSaveResult> {
+  if (!db) return { success: false, reason: "unconfigured" };
   try {
-    const leadsRef = collection(db, "leads");
-    const docRef = await addDoc(leadsRef, {
+    const docRef = await addDoc(collection(db, "leads"), {
       name: lead.name,
       contact: lead.contact,
       projectBrief: lead.projectBrief,
@@ -54,8 +44,7 @@ export async function saveLeadToFirestore(lead: LeadData) {
       createdAt: serverTimestamp(),
     });
     return { success: true, id: docRef.id, mode: "firestore" };
-  } catch (error) {
-    console.error("Error saving lead to Firestore:", error);
-    return { success: false, error: String(error) };
+  } catch {
+    return { success: false, reason: "failed" };
   }
 }

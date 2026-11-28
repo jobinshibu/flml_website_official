@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { GoogleGenerativeAI } from "@google/generative-ai";
+import { parsePageCommand, getRelatedProjectEnquiry, requestsTradingBotBuild, requestsProjectPlanning, getStudioBuildRequest } from "@/lib/logi-commands";
 
 const SYSTEM_PROMPT = `
 You are Logi, Principal Solutions Architect and AI Systems Consultant at First Logic Meta Lab (FLML).
@@ -17,12 +18,10 @@ LANGUAGE & SCRIPT RULES (STRICT):
   • If the user speaks or writes in Kannada (whether Kannada script or Kannada words in English letters like "namde", "onthu", "madbeku", "maddu beku", "hegidira", "enu", "kannada dalli"):
     YOU MUST RESPOND ENTIRELY IN PROPER KANNADA SCRIPT (ಕನ್ನಡ ಲಿಪಿಯಲ್ಲಿ ಮಾತ್ರ).
     DO NOT CONFUSE KANNADA WITH MALAYALAM!
-    Example Kannada response: "ಖಂಡಿತವಾಗಿಯೂ, ನಾವು ನಿಮಗಾಗಿ ಅತ್ಯುತ್ತಮ ಹೈ-ಸ್ಪೀಡ್ ಟ್ರೇಡಿಂಗ್ ಬಾಟ್ ಮತ್ತು ರಿಸ್ಕ್ ಮ್ಯಾನೇಜ್ಮೆಂಟ್ ಸಿಸ್ಟಮ್ ಅನ್ನು ಅಭಿವೃದ್ಧಿಪಡಿಸಬಹುದು. ನಿಮಗೆ ಯಾವ ರೀತಿಯ ಸ್ಟ್ರಾಟಜಿ ಬೇಕು ಎಂದು ತಿಳಿಸಿ."
   • If the user asks in Hindi: Respond in Hindi Devanagari script (हिंदी लिपि).
   • If the user speaks or writes in Tamil (whether Tamil script or Romanized Tamil / Tanglish like "ithukku munnadi", "pannirukingala", "panreenga", "neenga", "solla mudiyuma", "vanakkam", "epdi irukinga", "theriyuma"):
     YOU MUST RESPOND ENTIRELY IN PROPER TAMIL SCRIPT (தமிழ் எழுத்துக்களில் மட்டும்).
     DO NOT CONFUSE TAMIL WITH MALAYALAM!
-    Example Tamil response: "நிச்சயமாக! ஃபர்ஸ்ட் லாஜிக் மெட்டா லேபில் நாங்கள் அதிவேக அல்காரிதமிக் டிரேடிங் பாட்களை வெற்றிகரமாக உருவாக்கியுள்ளோம். உங்களுக்கு எந்த வகையான ஸ்ட்ரேடஜி தேவை என்று கூறுங்கள்."
   • If the user asks in Telugu: Respond in Telugu script (తెలుగు).
   • If the user asks in Arabic, Spanish, French, German: Respond in that respective language with standard authentic script.
   • If the user speaks in English: Respond in clean, professional English.
@@ -32,6 +31,11 @@ The user is viewing the First Logic Meta Lab website.
 - **Home / Hero**: Landing overview, capabilities, and solutions.
 - **Architecture Suite**: In-depth interactive engineering showcase (Quant Trading Bot, Kubernetes 10k RPS Autoscaling, Cryptographic Blockchain, Idempotent Payments, App Studio, Architecture Planner, AI Blueprint).
 - **Life / Client Deployments**: Production client systems and global deployments.
+
+APP STUDIO DEMOS:
+- App Studio has interactive Taxi, School ERP, and Voice/Video Calling previews accessible through Logi. Use [[STUDIO:theme:taxi]], [[STUDIO:theme:school]], or [[STUDIO:theme:calling]].
+- Calling is a local simulation with mute, speaker, camera and end-call controls; it never accesses a microphone, camera or a real contact. Taxi bookings and school fee payments are also simulations.
+- Product enquiries should open the matching Studio demo, not a case-study page. If no matching demo exists, open [[NAVIGATE:architecture:app-studio]] and say the exact demo is not available yet.
 
 CRITICAL NAVIGATION INSTRUCTIONS (STRICT):
 1. **NEVER NAVIGATE THE USER UNLESS THEY EXPLICITLY TELL YOU TO NAVIGATE**:
@@ -63,6 +67,16 @@ export async function POST(req: NextRequest) {
   try {
     const { messages, userMessage, currentSection } = await req.json();
     const historyList = messages || [];
+    const enquiry = getRelatedProjectEnquiry(typeof userMessage === "string" ? userMessage : "");
+    if (enquiry) return NextResponse.json({ reply: `${enquiry.reply} ${enquiry.action}`, source: "site" });
+
+    const tradingBuildRequest = requestsTradingBotBuild(typeof userMessage === "string" ? userMessage : "");
+    const projectPlanningRequest = requestsProjectPlanning(typeof userMessage === "string" ? userMessage : "");
+    const studioBuildRequest = getStudioBuildRequest(typeof userMessage === "string" ? userMessage : "");
+    const directCommand = parsePageCommand(typeof userMessage === "string" ? userMessage : "");
+    if (directCommand?.kind === "navigate") {
+      return NextResponse.json({ reply: `Opening ${directCommand.label} for you. [[NAVIGATE:${directCommand.target}${directCommand.section ? `:${directCommand.section}` : ""}]]` });
+    }
 
     let dynamicSystemPrompt = SYSTEM_PROMPT;
     if (currentSection) {
@@ -71,13 +85,25 @@ The user is currently on the section: "${currentSection.toUpperCase()}".
 `;
     }
 
-    const apiKey = process.env.GEMINI_API_KEY;
+    if (tradingBuildRequest) {
+      dynamicSystemPrompt += `\nThe user wants to build a trading bot. This website is configured to open its Trading Bot demo for this specific request. Briefly acknowledge the project, ask which market/exchange and strategy they want, and include [[NAVIGATE:architecture:trading]]. This is an allowed exception to the general navigation rule. The current build request is in English; reply in English unless the user explicitly asks for another language.`;
+    }
+
+    if (projectPlanningRequest) {
+      dynamicSystemPrompt += `\nThe user is asking about project planning. This website is configured to open the Architecture Planner section for this request. Briefly explain how First Logic Meta Lab handles project planning (discovery, architecture blueprint, milestones, and estimation), ask about their project goals or timeline, and include [[NAVIGATE:architecture:planner]]. This is an allowed exception to the general navigation rule.`;
+    }
+
+    if (studioBuildRequest) {
+      dynamicSystemPrompt += `\nThe user wants to build a ${studioBuildRequest.label} product. The site will open the existing ${studioBuildRequest.label} demo in App Studio on ${studioBuildRequest.platform}. Briefly acknowledge their project and ask one relevant requirements question. Explain this is an example demo, not a website already built for them. Reply in the user's language. Do not include navigation or click commands; the app will choose the demo.`;
+    }
+
+    const apiKey = process.env.GEMINI_API_KEY?.trim();
 
     if (apiKey) {
       try {
         const genAI = new GoogleGenerativeAI(apiKey);
         const model = genAI.getGenerativeModel({
-          model: "gemini-flash-lite-latest",
+          model: process.env.GEMINI_MODEL || "gemini-flash-lite-latest",
           systemInstruction: dynamicSystemPrompt,
         });
 
@@ -110,7 +136,7 @@ The user is currently on the section: "${currentSection.toUpperCase()}".
         const isGreeting = /^(hi|hello|hey|namaskaram|namaste|good\s*(morning|afternoon|evening)|hola|vanakkam|salam)\b/i.test(lowerQ);
         const hasExplicitNavRequest = /(open|take me to|navigate to|go to|switch to|show me\s*(the\s*)?(page|section|architecture|life))/i.test(lowerQ);
 
-        if (!hasExplicitNavRequest) {
+        if (!hasExplicitNavRequest && !tradingBuildRequest && !projectPlanningRequest) {
           responseText = responseText.replace(/\[\[NAVIGATE:[^\]]+\]\]/g, "");
         }
 
@@ -124,15 +150,49 @@ The user is currently on the section: "${currentSection.toUpperCase()}".
           if (!responseText.includes("[[CLICK:")) responseText += " [[CLICK:mineBtn]]";
         }
 
-        return NextResponse.json({ reply: responseText });
+        if (tradingBuildRequest) {
+          // Keep the requested destination deterministic while Gemini writes the reply.
+          responseText = responseText.replace(/\[\[NAVIGATE:[^\]]+\]\]/g, "").trim();
+          responseText += " [[NAVIGATE:architecture:trading]]";
+        }
+        if (projectPlanningRequest) {
+          responseText = responseText.replace(/\[\[NAVIGATE:[^\]]+\]\]/g, "").trim();
+          responseText += " [[NAVIGATE:architecture:planner]]";
+        }
+        if (studioBuildRequest) {
+          responseText = responseText.replace(/\[\[(?:NAVIGATE|STUDIO|CLICK|MULTI_CLICK):[^\]]+\]\]/g, "").trim();
+          responseText += ` [[STUDIO:cmd:${studioBuildRequest.command}]]`;
+        }
+        return NextResponse.json({ reply: responseText, source: "gemini" });
       } catch (geminiErr: any) {
-        console.error("AI Live Error, falling back to local reasoning:", geminiErr);
+        console.error("Logi AI request failed", { status: geminiErr?.status || "unknown" });
       }
     }
 
     // Contextual Fallback
     const p = (userMessage || "").toLowerCase().trim();
-    let reply = "Hello! I'm Logi, Principal Solutions Architect at First Logic Meta Lab. How can I assist you with your system architecture or development needs today?";
+    let reply = "I’m having trouble reaching the AI service right now. You can still ask me to open a page or click a named button.";
+
+    if (studioBuildRequest) {
+      return NextResponse.json({
+        reply: `I’ll show you our ${studioBuildRequest.label} example in App Studio. What features would you like for your project? [[STUDIO:cmd:${studioBuildRequest.command}]]`,
+        isFallback: true,
+      });
+    }
+
+    if (tradingBuildRequest) {
+      return NextResponse.json({
+        reply: "I’ll open our Trading Bot demo. My AI connection is temporarily unavailable, but we can start with your requirements: which market or exchange should the bot use? [[NAVIGATE:architecture:trading]]",
+        isFallback: true,
+      });
+    }
+
+    if (projectPlanningRequest) {
+      return NextResponse.json({
+        reply: "Let me take you to our Architecture Planner so we can map out your project scope, milestones, and architecture. What kind of project are you planning? [[NAVIGATE:architecture:planner]]",
+        isFallback: true,
+      });
+    }
 
     // If user asked in Malayalam / Manglish:
     if (/[\u0D00-\u0D7F]/.test(userMessage || "") || p.includes("malayala") || p.includes("samsari") || p.includes("namaskaram") || p.includes("manglish")) {

@@ -1,5 +1,6 @@
 "use client";
 
+import { submitLead } from "@/lib/lead-submission";
 import { useState, useEffect, useRef } from "react";
 import { motion, AnimatePresence } from "framer-motion";
 import Image from "next/image";
@@ -65,6 +66,7 @@ export default function ChatWidget() {
   const [leadContact, setLeadContact] = useState("");
   const [isSubmittingLead, setIsSubmittingLead] = useState(false);
   const [leadSubmitted, setLeadSubmitted] = useState(false);
+  const [leadError, setLeadError] = useState("");
   const [showInlineLeadForm, setShowInlineLeadForm] = useState(false);
   const [currentProjectScope, setCurrentProjectScope] = useState("");
 
@@ -155,15 +157,9 @@ export default function ChatWidget() {
     setIsSubmittingLead(true);
 
     try {
-      await fetch("/api/lead", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          name: leadName,
-          contact: leadContact,
-          projectBrief: currentProjectScope || "Website Chatbot Inquiry",
-        }),
-      });
+      setLeadError("");
+      await submitLead({ name: leadName.trim(), contact: leadContact.trim(),
+        projectBrief: (currentProjectScope || "Website Chatbot Inquiry").slice(-8000) });
 
       setLeadSubmitted(true);
       setShowInlineLeadForm(false);
@@ -178,7 +174,7 @@ export default function ChatWidget() {
         },
       ]);
     } catch (err) {
-      console.error("Lead submission error:", err);
+      setLeadError("Your inquiry could not be saved. Please try again or email info@firstlogicmetalab.com.");
     } finally {
       setIsSubmittingLead(false);
     }
@@ -367,6 +363,7 @@ export default function ChatWidget() {
               )}
 
               {/* Inline Lead Capture Form */}
+              {leadError && <p role="alert" className="text-xs text-red-300">{leadError}</p>}
               {showInlineLeadForm && !leadSubmitted && (
                 <motion.div
                   initial={{ opacity: 0, y: 10 }}

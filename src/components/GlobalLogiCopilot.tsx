@@ -4,7 +4,14 @@ import { useState, useEffect, useRef } from "react";
 import { motion, AnimatePresence, useMotionValue, animate } from "framer-motion";
 import { useRouter } from "next/navigation";
 import Image from "next/image";
-import ByteSprite from "@/components/ByteSprite";
+import { submitLead } from "@/lib/lead-submission";
+import ByteSprite, { type BytePose } from "@/components/ByteSprite";
+import LogiPowerEffects from "@/components/logi/LogiPowerEffects";
+import LogiAimSprite from "@/components/logi/LogiAimSprite";
+import { getLogiAim } from "@/lib/logi-aim";
+import { getPhoneApproach } from "@/lib/logi-phone-flight";
+import { useLogiGestures } from "@/components/logi/useLogiGestures";
+import { parsePageCommand, getRelatedProjectEnquiry, getStudioDemoCommand, matchControlNames, resolveSiteDestination, type PageCommand } from "@/lib/logi-commands";
 import {
   Mic, MicOff, Volume2, VolumeX, Send, Sparkles,
   X, ArrowRight, ShieldCheck, Compass, Move, Maximize2, Minimize2
@@ -65,6 +72,11 @@ export default function GlobalLogiCopilot() {
   const mascotX = useMotionValue(0);
   const mascotY = useMotionValue(0);
   const [isInitialized, setIsInitialized] = useState(false);
+  const studioActiveRef = useRef(false);
+  const [studioLogi, setStudioLogi] = useState<{
+    pose: BytePose; bubble: string; width: number; height: number;
+  } | null>(null);
+
   const [isDragging, setIsDragging] = useState(false);
   const [isWalking, setIsWalking] = useState(false);
   const [walkGesture, setWalkGesture] = useState<"backflip" | "wave" | null>(null);
@@ -119,6 +131,8 @@ export default function GlobalLogiCopilot() {
   const [leadContact, setLeadContact] = useState("");
   const [leadSubmitted, setLeadSubmitted] = useState(false);
   const [isSubmittingLead, setIsSubmittingLead] = useState(false);
+  const [leadError, setLeadError] = useState("");
+  const leadSubmittingRef = useRef(false);
 
   const speechRecRef = useRef<any>(null);
   const activeUtteranceRef = useRef<SpeechSynthesisUtterance | null>(null);
@@ -128,6 +142,53 @@ export default function GlobalLogiCopilot() {
   const bubbleTimeoutRef = useRef<any>(null);
   const chatDrawerRef = useRef<HTMLDivElement>(null);
   const mascotRef = useRef<HTMLButtonElement>(null);
+
+  const [powerFacesLeft, setPowerFacesLeft] = useState(false);
+  const [powerArm, setPowerArm] = useState({ angle: -90, armScale: 1, wrist: { x: 940, y: 655 }, elbow: { x: 841, y: 655 } });
+  const [powerOrigin, setPowerOrigin] = useState({ x: 0, y: 0 });
+  const [phoneStart, setPhoneStart] = useState({ x: 0, y: 0 });
+  const gestures = useLogiGestures(() => {
+    if (isDragging) return;
+    if (navigationActiveRef.current) cancelNavigation();
+    setIsOpen((prev) => {
+      const nextOpen = !prev;
+      if (!nextOpen) {
+        // Closing:
+        setBotState("happy");
+        if (!hasUserMovedRef.current) {
+          flyMascotTo(window.innerWidth - 120, Math.max(window.innerHeight - 180, 20));
+        }
+        setTimeout(() => setBotState("idle"), 1200);
+      } else {
+        // Opening:
+        setBotState("wave");
+        if (!hasUserMovedRef.current) {
+          flyMascotTo(window.innerWidth - 120, Math.max(40, window.innerHeight - 380), "wave");
+        }
+        setTimeout(() => setBotState("idle"), 1600);
+      }
+      return nextOpen;
+    });
+  }, (power, target) => {
+    if (navigationActiveRef.current) cancelNavigation();
+    stopMoveAnimations();
+    isWalkingRef.current = false;
+    setIsWalking(false);
+    setWalkGesture(null);
+    if (inactivityTimerRef.current) clearTimeout(inactivityTimerRef.current);
+    if (returnTimerRef.current) clearTimeout(returnTimerRef.current);
+    setShowSpeechBubble(false);
+    const rect = mascotRef.current?.getBoundingClientRect();
+    const width = rect?.width || 120, height = rect?.height || 130;
+    const left = rect?.left ?? mascotX.get(), top = rect?.top ?? mascotY.get();
+    const aim = getLogiAim({ left, top, width, height }, target, power);
+    setPowerFacesLeft(aim.facesLeft);
+    setPowerArm({ angle: aim.angle, armScale: aim.armScale, wrist: aim.wrist, elbow: aim.elbow });
+    const origin = aim.origin;
+    setPowerOrigin(origin);
+    setPhoneStart(getPhoneApproach(origin, target, { width: window.innerWidth, height: window.innerHeight }));
+  });
+
 
   useEffect(() => () => {
     speechRunRef.current++;
@@ -227,6 +288,7 @@ export default function GlobalLogiCopilot() {
     targetY: number,
     transition: Record<string, unknown> = { type: "spring", stiffness: 120, damping: 18 }
   ) => {
+    if (studioActiveRef.current) return;
     stopMoveAnimations();
     moveAnimRef.current = [
       animate(mascotX, targetX, transition),
@@ -250,6 +312,87 @@ export default function GlobalLogiCopilot() {
       }, 8000);
     }
   }, []);
+
+  // App Studio supplies an invisible position/state anchor; this is the only rendered Logi.
+  useEffect(() => {
+    if (!isInitialized) return;
+    const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
+    let frame = 0;
+    let previousSnapshot = "";
+    let joinedAt = 0;
+    let origin = { x: 0, y: 0 };
+    let wasSuspended = false;
+    const poses: Record<string, BytePose> = {
+      idle: "idle", wave: "waving", happy: "happy", listen: "listening",
+      tap: "pointing", confused: "thinking",
+    };
+    const followStudio = (now: number) => {
+      const studio = document.getElementById("studio");
+      const anchor = document.getElementById("stBot");
+      const bounds = studio?.getBoundingClientRect();
+      const active = !!(studio && anchor && bounds && bounds.width > 0 &&
+        bounds.top < window.innerHeight * 0.65 && bounds.bottom > 200);
+      if (active && studio && anchor) {
+        if (!studioActiveRef.current) {
+          studioActiveRef.current = true;
+          isWalkingRef.current = false;
+          setIsWalking(false);
+          setWalkGesture(null);
+          if (inactivityTimerRef.current) clearTimeout(inactivityTimerRef.current);
+          if (returnTimerRef.current) clearTimeout(returnTimerRef.current);
+          stopMoveAnimations();
+          origin = { x: mascotX.get(), y: mascotY.get() };
+          joinedAt = now;
+          studio.dispatchEvent(new Event("flml:studio_enter"));
+        }
+        // Navigation can temporarily borrow Logi to point at another page's control.
+        if (!navigationActiveRef.current && !gestures.busy.current) {
+          if (wasSuspended) {
+            stopMoveAnimations();
+            origin = { x: mascotX.get(), y: mascotY.get() };
+            joinedAt = now;
+          }
+          const target = anchor.getBoundingClientRect();
+          const progress = reducedMotion.matches ? 1 : Math.min(1, (now - joinedAt) / 650);
+          const eased = progress * progress * (3 - 2 * progress);
+          mascotX.set(origin.x + (target.left - origin.x) * eased);
+          mascotY.set(origin.y + (target.top - origin.y) * eased);
+          const state = anchor.dataset.state || "idle";
+          const bubble = document.getElementById("stBub");
+          const snapshot = {
+            pose: (progress < 1 ? (target.left < origin.x ? "movingLeft" : "moving")
+              : state === "move" ? (anchor.dataset.direction === "left" ? "movingLeft" : "moving")
+              : state === "tap" ? "pointing"
+              : anchor.dataset.speaking === "true" ? "speaking"
+              : poses[state] || "idle") as BytePose,
+            bubble: bubble && !bubble.hidden ? bubble.textContent || "" : "",
+            width: target.width, height: target.height,
+          };
+          const key = JSON.stringify(snapshot);
+          if (key !== previousSnapshot) {
+            previousSnapshot = key;
+            setStudioLogi(snapshot);
+          }
+        }
+        wasSuspended = navigationActiveRef.current || gestures.busy.current;
+      } else if (studioActiveRef.current) {
+        studioActiveRef.current = false;
+        setStudioLogi(null);
+        previousSnapshot = "";
+        wasSuspended = false;
+        setBotState("idle");
+        if (!navigationActiveRef.current) {
+          const rest = hasUserMovedRef.current ? idealPositionRef.current : {
+            x: Math.max(window.innerWidth - 120, 20), y: Math.max(window.innerHeight - 180, 20),
+          };
+          moveMascotTo(rest.x, rest.y, { duration: reducedMotion.matches ? 0 : 0.65, ease: "easeInOut" });
+        }
+      }
+      frame = requestAnimationFrame(followStudio);
+    };
+    frame = requestAnimationFrame(followStudio);
+    return () => cancelAnimationFrame(frame);
+  }, [isInitialized]);
 
   // Idle Walking Mode: after 5s without interaction, walk along the bottom of the screen.
   // Any interaction during walking stops it and runs Logi back to the ideal position.
@@ -283,7 +426,7 @@ export default function GlobalLogiCopilot() {
     };
 
     const startWalking = () => {
-      if (document.hidden || motionPreference.matches || navigationActiveRef.current || isWalkingRef.current || isOpen || isDragging || isLoading || isListening || isSpeaking) return;
+      if (gestures.busy.current || studioActiveRef.current || document.hidden || motionPreference.matches || navigationActiveRef.current || isWalkingRef.current || isOpen || isDragging || isLoading || isListening || isSpeaking) return;
       isWalkingRef.current = true;
       gestureUntil = 0;
       setWalkGesture(null);
@@ -383,7 +526,7 @@ export default function GlobalLogiCopilot() {
 
     const scheduleWalking = () => {
       clearInactivityTimer();
-      if (document.hidden || motionPreference.matches || navigationActiveRef.current || isOpen || isDragging || isLoading || isListening || isSpeaking) return;
+      if (gestures.busy.current || studioActiveRef.current || document.hidden || motionPreference.matches || navigationActiveRef.current || isOpen || isDragging || isLoading || isListening || isSpeaking) return;
       inactivityTimerRef.current = setTimeout(startWalking, IDLE_WALK_DELAY_MS);
     };
 
@@ -421,7 +564,7 @@ export default function GlobalLogiCopilot() {
       document.removeEventListener("visibilitychange", handleMotionChange);
       events.forEach((evt) => window.removeEventListener(evt, handleUserInteraction));
     };
-  }, [isInitialized, isOpen, isDragging, isLoading, isListening, isSpeaking, navigationPhase]);
+  }, [isInitialized, isOpen, isDragging, isLoading, isListening, isSpeaking, navigationPhase, !!studioLogi]);
 
   // Auto-scroll chat
   useEffect(() => {
@@ -787,7 +930,12 @@ export default function GlobalLogiCopilot() {
     moveAnimRef.current = travel;
 
     void Promise.all(travel).then(() => {
-      if (run !== navigationRunRef.current || !button.isConnected) return;
+      if (run !== navigationRunRef.current) return;
+      if (!button.isConnected || !button.getClientRects().length) {
+        cancelNavigation();
+        triggerBubble("That control is no longer available. Please name the control again.", 4000);
+        return;
+      }
       // Re-measure after travel in case the viewport changed while moving.
       const contact = locate();
       mascotX.set(contact.x);
@@ -799,7 +947,11 @@ export default function GlobalLogiCopilot() {
           duration: reducedMotion ? 0 : 0.18, ease: "easeOut",
         })];
         later(() => {
-          if (!button.isConnected) { cancelNavigation(); return; }
+          if (!button.isConnected || !button.getClientRects().length || button.matches(':disabled, [aria-disabled="true"]')) {
+            cancelNavigation();
+            triggerBubble("That control is no longer available. Please name the control again.", 4000);
+            return;
+          }
           setNavigationPhase("tapping");
           button.click();
           later(() => {
@@ -824,8 +976,71 @@ export default function GlobalLogiCopilot() {
     });
   };
 
+  // Resolve the destination first, then reveal its page before looking for controls.
+  const openSiteDestination = (destination: Exclude<PageCommand, { kind: "click" }>, afterArrival?: () => void) => {
+    cancelNavigation();
+    setIsOpen(false);
+    if (destination.kind === "route") {
+      router.push(destination.href);
+      return;
+    }
+    const run = navigationRunRef.current;
+    const waitForVisible = (id: string, ready: (element: HTMLElement) => void) => {
+      const deadline = performance.now() + 8000;
+      const check = () => {
+        if (run !== navigationRunRef.current) return;
+        const element = document.getElementById(id);
+        if (window.location.pathname === "/" && element && element.getClientRects().length && getComputedStyle(element).visibility !== "hidden") {
+          ready(element);
+        } else if (performance.now() < deadline) {
+          navigationTimersRef.current.push(setTimeout(check, 60));
+        } else {
+          triggerBubble(`I couldn’t load ${destination.label}. Please try again.`, 5000);
+        }
+      };
+      check();
+    };
+    const openSection = () => {
+      if (!destination.section) return;
+      // A tab click changes the navigation run; wait against the new run here.
+      const sectionRun = navigationRunRef.current;
+      const deadline = performance.now() + 8000;
+      const reveal = () => {
+        if (sectionRun !== navigationRunRef.current) return;
+        const section = document.getElementById(destination.section!);
+        if (!section?.getClientRects().length) {
+          if (performance.now() < deadline) navigationTimersRef.current.push(setTimeout(reveal, 60));
+          else triggerBubble(`I couldn’t load ${destination.label}. Please try again.`, 5000);
+          return;
+        }
+        const button = document.getElementById(`sidemenu-${destination.section}`);
+        const menu = button?.parentElement;
+        if (button?.getClientRects().length && menu && getComputedStyle(menu).opacity !== "0") {
+          navigateWithMascot(button, afterArrival);
+        } else {
+          // On smaller screens the side menu is hidden; scroll to the real section.
+          const top = section.getBoundingClientRect().top + window.scrollY - (destination.section === "app-studio" ? 25 : 100);
+          window.scrollTo({ top, behavior: "smooth" });
+          afterArrival?.();
+        }
+      };
+      reveal();
+    };
+    if (window.location.pathname !== "/") router.push("/", { scroll: false });
+    waitForVisible(`nav-tab-${destination.target}`, button => {
+      const section = destination.section ? document.getElementById(destination.section) : null;
+      if (window.location.pathname === "/" && section?.getClientRects().length) openSection();
+      else navigateWithMascot(button, destination.section ? openSection : undefined);
+    });
+  };
+
   // Execute Site Navigation Actions from AI token tags (e.g. [[NAVIGATE:clients:healine]])
-  const handleActionTokens = (text: string) => {
+  const handleActionTokens = (text: string, onArrived?: () => void) => {
+    // Older model replies can still name case studies; keep product enquiries in Studio.
+    text = text.replace(/\[\[NAVIGATE:clients(?::([a-zA-Z0-9_-]+))?\]\]/g, (_token, project) =>
+      (project ? getRelatedProjectEnquiry(`open ${project}`)?.action : null)
+      || "[[NAVIGATE:architecture:app-studio]]");
+
     // Check for Lead Form trigger token
     if (text.includes("[[TRIGGER_LEAD_FORM]]")) {
       setShowLeadForm(true);
@@ -908,177 +1123,67 @@ export default function GlobalLogiCopilot() {
     if (studioMatch && typeof window !== "undefined") {
       const actionType = studioMatch[1];
       const actionArg = studioMatch[2] || "";
-      const studioSec = document.getElementById("app-studio");
-      if (studioSec) {
-        studioSec.scrollIntoView({ behavior: "smooth", block: "center" });
-      }
-
-      setTimeout(() => {
-        if (actionType === "theme") {
-          const themeBtn = document.querySelector(`[data-theme-pick="${actionArg}"]`) as HTMLElement;
-          if (themeBtn) {
-            const rect = themeBtn.getBoundingClientRect();
-            setBotState("flight");
-            flyMascotTo(Math.max(rect.left - 20, 20), Math.max(rect.top - 65, 40));
-            triggerBubble(`Switching style to ${actionArg.toUpperCase()}… ⚡`, 1800);
-            setTimeout(() => {
-              setBotState("tap");
-              themeBtn.click();
-              setTimeout(() => {
-                setBotState("happy");
-                setTimeout(() => returnMascotToRest(), 1600);
-              }, 350);
-            }, 700);
-          }
-        } else if (actionType === "cmd") {
-          window.dispatchEvent(new CustomEvent("flml:studio_cmd", { detail: actionArg }));
-          const previewApp = document.getElementById("stApp");
-          if (previewApp) {
-            const rect = previewApp.getBoundingClientRect();
-            setBotState("flight");
-            flyMascotTo(Math.max(rect.left + rect.width / 2 - 40, 20), Math.max(rect.top + 80, 40));
-            triggerBubble(`Interacting on preview: "${actionArg}"… ⚡`, 2000);
-            setTimeout(() => {
-              setBotState("tap");
-              setTimeout(() => {
-                setBotState("happy");
-                setTimeout(() => returnMascotToRest(), 1800);
-              }, 400);
-            }, 800);
-          }
-        }
-      }, 400);
-    }
-
-    // Check for navigation tokens
-    const navMatch = text.match(/\[\[NAVIGATE:([a-zA-Z0-9_-]+)(?::([a-zA-Z0-9_-]+))?\]\]/);
-    if (navMatch) {
-      const tabOrSection = navMatch[1];
-      const targetSub = navMatch[2];
-
-      if (tabOrSection === "clients" || tabOrSection === "life") {
-        if (typeof window !== "undefined") {
-          // 1. Locate the top navbar "Life" tab button
-          const targetNavBtn = document.getElementById("nav-tab-life");
-          const rect = targetNavBtn ? targetNavBtn.getBoundingClientRect() : { left: 240, top: 40 };
-
-          // 2. Mascot flies up to the "Life" button
-          setBotState("flight");
-          moveMascotTo(Math.max(rect.left - 30, 20), Math.max(rect.top + 10, 20));
-          triggerBubble("Clicking Life for you… ✨", 2200);
-
-          // 3. After mascot lands, trigger the click animation & tab switch
-          setTimeout(() => {
-            setBotState("happy");
-            window.dispatchEvent(new CustomEvent("flml:tab_transition", { detail: "life" }));
-            setTimeout(() => {
-              setBotState("idle");
-              // Return to comfortable reading position
-              flyMascotTo(window.innerWidth - 120, window.innerHeight - 170);
-            }, 1800);
-          }, 1100);
-        }
-      } else if (tabOrSection === "architecture") {
-        if (typeof window !== "undefined") {
-          // 1. Map aliases to exact element IDs
-          let targetId = targetSub || "";
-          if (targetId === "blockchain" || targetId === "crypto" || targetId === "chain") targetId = "chain-demo";
-          if (targetId === "trading" || targetId === "trade" || targetId === "bot") targetId = "bot-demo";
-          if (targetId === "scale" || targetId === "traffic" || targetId === "autoscaling") targetId = "scale-demo";
-          if (targetId === "payment" || targetId === "payments") targetId = "pay-demo";
-          if (targetId === "studio") targetId = "app-studio";
-          if (targetId === "doctrine") targetId = "story";
-
-          // If user is already on the target section in viewport, do NOT re-scroll or re-transition!
-          const targetEl = targetId ? document.getElementById(targetId) : null;
-          if (targetEl) {
-            const rect = targetEl.getBoundingClientRect();
-            // If already in middle of viewport (visible on screen), do nothing!
-            if (rect.top >= -100 && rect.top <= window.innerHeight * 0.75) {
-              return;
-            }
-          }
-
-          // Wait for the visible finger tap before changing the Architecture tab.
-
-          const findAndFlyToSection = () => {
-            // First check if side menu button exists (e.g. sidemenu-planner)
-            const sideBtn = document.getElementById(`sidemenu-${targetId}`);
-            const el = targetId ? document.getElementById(targetId) : null;
-
-            if (sideBtn && sideBtn.offsetParent !== null) {
-              // Fly mascot directly to the side menu item and click it!
-              const rect = sideBtn.getBoundingClientRect();
-              setBotState("flight");
-              flyMascotTo(Math.max(rect.left + rect.width + 10, 20), Math.max(rect.top - 20, 20));
-              triggerBubble(`Navigating to ${targetId.toUpperCase()}… ⚡`, 2000);
-
-              setTimeout(() => {
-                setBotState("tap");
-                sideBtn.click();
-                setTimeout(() => {
-                  setBotState("happy");
-                  setTimeout(() => {
-                    returnMascotToRest();
-                  }, 1800);
-                }, 350);
-              }, 600);
-            } else if (el) {
-              const rect = el.getBoundingClientRect();
-              setBotState("flight");
-              // Fly mascot directly to the target section title
-              flyMascotTo(Math.max(window.innerWidth / 2 - 40, 20), Math.max(rect.top - 40, 60));
-              triggerBubble(`Opening ${targetId.replace("-demo", "").toUpperCase()}… ⚡`, 2200);
-
-              setTimeout(() => {
-                el.scrollIntoView({ behavior: "smooth", block: "center" });
-                setBotState("tap");
-                setTimeout(() => {
-                  setBotState("happy");
-                  setTimeout(() => {
-                    returnMascotToRest();
-                  }, 1800);
-                }, 400);
-              }, 400);
+      if (actionType === "theme" || actionType === "cmd") {
+        const command = actionType === "theme" ? `show ${actionArg}` : actionArg;
+        openSiteDestination({ kind: "navigate", target: "architecture", section: "app-studio", label: "App Studio" }, () => {
+          const run = navigationRunRef.current;
+          const deadline = performance.now() + 8000;
+          const sendWhenReady = () => {
+            if (run !== navigationRunRef.current) return;
+            const studio = document.getElementById("studio");
+            const rect = studio?.getBoundingClientRect();
+            if (studio?.dataset.logiReady === "true" && rect && rect.width > 0 && rect.top < window.innerHeight * 0.65 && rect.bottom > 200) {
+              window.dispatchEvent(new CustomEvent("flml:studio_cmd", { detail: command }));
+            } else if (performance.now() < deadline) {
+              navigationTimersRef.current.push(setTimeout(sendWhenReady, 60));
+            } else {
+              triggerBubble("App Studio is still loading. Please try your request again.", 5000);
             }
           };
-
-          const targetNavBtn = document.getElementById("nav-tab-architecture");
-          if (targetNavBtn) {
-            navigateWithMascot(targetNavBtn, targetId ? findAndFlyToSection : undefined);
-          }
-        }
-      } else if (tabOrSection === "flml") {
-        if (typeof window !== "undefined") {
-          const targetNavBtn = document.getElementById("nav-tab-flml");
-          const rect = targetNavBtn ? targetNavBtn.getBoundingClientRect() : { left: 40, top: 40 };
-
-          setBotState("flight");
-          moveMascotTo(Math.max(rect.left - 20, 20), Math.max(rect.top + 10, 20));
-          triggerBubble("Clicking FLML… 🚀", 2200);
-
-          setTimeout(() => {
-            setBotState("happy");
-            window.dispatchEvent(new CustomEvent("flml:tab_transition", { detail: "flml" }));
-            setTimeout(() => {
-              setBotState("idle");
-              flyMascotTo(window.innerWidth - 120, window.innerHeight - 170);
-            }, 1800);
-          }, 1100);
-        }
-      } else if (targetSub) {
-        // Direct project detail page only if specifically clients:project
-        router.push(`/${targetSub}`);
-        triggerBubble(`Navigating to ${targetSub.toUpperCase()} deployment…`, 3500);
-      } else {
-        const el = document.getElementById(tabOrSection);
-        el?.scrollIntoView({ behavior: "smooth" });
-        if (el) {
-          const rect = el.getBoundingClientRect();
-          flyMascotTo(Math.min(rect.right - 80, window.innerWidth - 100), Math.max(rect.top + 60, 80));
-        }
+          sendWhenReady();
+        });
       }
     }
+
+    // AI navigation and explicit commands share the same cross-page navigation path.
+    const navMatch = text.match(/\[\[NAVIGATE:([a-zA-Z0-9_-]+)(?::([a-zA-Z0-9_-]+))?\]\]/);
+    if (navMatch && !studioMatch) {
+      const [, target, subsection] = navMatch;
+      const destination = (subsection ? resolveSiteDestination(subsection) : null)
+        || parsePageCommand(`open ${target}`);
+      if (destination && destination.kind !== "click") openSiteDestination(destination, onArrived);
+    }
+  };
+
+  const findCommandControl = (target: string) => {
+    const controls = Array.from(document.querySelectorAll<HTMLElement>(
+      'button, a[href], summary, input[type="button"], input[type="submit"], input[type="checkbox"], input[type="radio"], [role="button"], [role="tab"], [role="checkbox"], [role="radio"]'
+    )).filter((element) => {
+      const style = getComputedStyle(element);
+      return element.getClientRects().length > 0 && style.visibility !== "hidden" && style.opacity !== "0"
+        && !element.matches(':disabled, [aria-disabled="true"]')
+        && !element.closest('[inert], [aria-hidden="true"], nextjs-portal, [data-logi-ui]')
+        && !chatDrawerRef.current?.contains(element);
+    });
+    const labels = controls.map((element) => {
+      const labelledBy = element.getAttribute("aria-labelledby")?.split(/\s+/)
+        .map((id) => document.getElementById(id)?.textContent || "").join(" ");
+      const inputLabels = element instanceof HTMLInputElement
+        ? Array.from(element.labels || []).map((label) => label.textContent || "").join(" ") : "";
+      const label = element.getAttribute("aria-label") || labelledBy || inputLabels
+        || element.innerText?.trim() || element.getAttribute("title") || element.getAttribute("value") || element.id;
+      const section = element.closest("section, [id]")?.parentElement?.closest("section, [id]");
+      const context = section?.querySelector("h2, h3")?.textContent?.trim();
+      return { label, aliases: [label, element.id, element.getAttribute("title") || "", context ? `${context} ${label}` : ""] };
+    });
+    const matches = matchControlNames(target, labels.map((item) => item.aliases));
+    if (matches.length === 1) {
+      const index = matches[0];
+      return { element: controls[index], label: labels[index].label, message: "" };
+    }
+    return { element: null, label: "", message: matches.length > 1
+      ? `I found more than one control matching “${target}”. Please include the section or full button label.`
+      : `I couldn’t find an available control called “${target}” on this page. Tell me the button or link’s label, or open its page first.` };
   };
 
   // Send message
@@ -1102,6 +1207,62 @@ export default function GlobalLogiCopilot() {
     setInterimTranscript("");
     setIsLoading(true);
     setBotState("listen");
+
+    const demoCommand = studioActiveRef.current
+      ? getStudioDemoCommand(query, document.getElementById("stFrame")?.dataset.theme || "") : null;
+    if (demoCommand) {
+      const reply = `I’ll ${demoCommand} in the demo.`;
+      setMessages(previous => [...previous, { id: "b_" + Date.now(), role: "assistant", content: reply,
+        timestamp: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) }]);
+      setIsLoading(false);
+      setIsOpen(false);
+      window.dispatchEvent(new CustomEvent("flml:studio_cmd", { detail: demoCommand }));
+      return;
+    }
+
+    const enquiry = getRelatedProjectEnquiry(query);
+    if (enquiry) {
+      setMessages(previous => [...previous, {
+        id: "b_" + Date.now(), role: "assistant", content: enquiry.reply,
+        timestamp: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
+      }]);
+      setIsLoading(false);
+      setBotState("happy");
+      const planner = enquiry.action.includes("[[NAVIGATE:architecture:planner]]");
+      if (!planner) speakText(enquiry.reply);
+      handleActionTokens(enquiry.action, planner ? () => speakText(enquiry.reply) : undefined);
+      triggerBubble(enquiry.reply, 9000);
+      return;
+    }
+
+    const command = parsePageCommand(query);
+    if (command) {
+      const result = command.kind === "click" ? findCommandControl(command.target) : null;
+      const reply = command.kind !== "click" ? `I’ll open ${command.label} for you.`
+        : result?.element ? `I’ll tap ${result.label} for you.` : result!.message;
+      setMessages((previous) => [...previous, {
+        id: "b_" + Date.now(), role: "assistant", content: reply,
+        timestamp: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
+      }]);
+      setIsLoading(false);
+      setBotState("idle");
+      if (command.kind !== "click") {
+        if (command.kind === "navigate" && command.section === "planner") {
+          openSiteDestination(command, () => speakText(reply));
+        } else {
+          speakText(reply);
+          openSiteDestination(command);
+        }
+      } else if (result?.element) {
+        speakText(reply);
+        result.element.scrollIntoView({ behavior: "instant", block: "center", inline: "nearest" });
+        navigateWithMascot(result.element);
+      } else {
+        speakText(reply);
+        triggerBubble(reply, 5500);
+      }
+      return;
+    }
 
     try {
       const res = await fetch("/api/chat", {
@@ -1128,12 +1289,16 @@ export default function GlobalLogiCopilot() {
       setIsLoading(false);
       setBotState("happy");
 
-      // Handle speech
-      speakText(reply);
+      const deferVoiceUntilArrival = reply.includes("[[NAVIGATE:architecture:planner]]");
+
+      // Handle speech (defer until arrival when navigating to Architecture -> Planner)
+      if (!deferVoiceUntilArrival) {
+        speakText(reply);
+      }
 
       // If reply contains an action command (navigation, click, or lead form)
-      if (reply.includes("[[NAVIGATE:") || reply.includes("[[CLICK:") || reply.includes("[[TRIGGER_LEAD_FORM]]")) {
-        handleActionTokens(reply);
+      if (reply.includes("[[NAVIGATE:") || reply.includes("[[CLICK:") || reply.includes("[[TRIGGER_LEAD_FORM]]") || reply.includes("[[MULTI_CLICK:") || reply.includes("[[STUDIO:")) {
+        handleActionTokens(reply, deferVoiceUntilArrival ? () => speakText(reply) : undefined);
       }
 
       // Show floating bubble on mascot (ensure balanced ** markers so bold doesn't get cut in half)
@@ -1149,28 +1314,36 @@ export default function GlobalLogiCopilot() {
   };
 
   // Handle lead form submission
-  const handleLeadSubmit = (e: React.FormEvent) => {
+  const handleLeadSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!leadName || !leadContact) return;
-
+    const name = leadName.trim(), contact = leadContact.trim();
+    if (leadSubmittingRef.current) return;
+    if (!name || !contact) { setLeadError("Please enter your name and contact details."); return; }
+    leadSubmittingRef.current = true;
     setIsSubmittingLead(true);
-    setTimeout(() => {
-      setIsSubmittingLead(false);
+    setLeadError("");
+    try {
+      await submitLead({ name, contact, projectBrief: messages.filter(message => message.role === "user")
+        .map(message => message.content).join("\n").slice(-8000) || "General project inquiry" });
       setLeadSubmitted(true);
       setShowLeadForm(false);
       setBotState("happy");
-      const confirmationMsg: ChatMessage = {
-        id: "conf_" + Date.now(),
-        role: "assistant",
-        content: `Thank you, **${leadName}**! ✨\n\nOur Senior Solutions Architect has received your scope inquiry. We are reviewing your technical requirements and will contact you via **${leadContact}** within 24 hours to schedule a discovery call.`,
-        timestamp: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
-      };
-      setMessages((prev) => [...prev, confirmationMsg]);
-      speakText(`Thank you, ${leadName}! Our engineering team will review your specifications and contact you directly.`);
-    }, 1100);
+      const confirmation = `Thank you, ${name}! Your inquiry has been saved for the FLML team, with ${contact} as your contact information.`;
+      setMessages(previous => [...previous, {
+        id: "conf_" + Date.now(), role: "assistant", content: confirmation,
+        timestamp: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
+      }]);
+      speakText(confirmation);
+    } catch {
+      setLeadError("Your inquiry could not be saved. Please try again or email info@firstlogicmetalab.com.");
+      setBotState("idle");
+    } finally {
+      leadSubmittingRef.current = false;
+      setIsSubmittingLead(false);
+    }
   };
 
-  const activeWalkGesture = isWalking && !isDragging && !isOpen && !isSpeaking && !navigationPhase
+  const activeWalkGesture = !gestures.power && isWalking && !isDragging && !isOpen && !isSpeaking && !navigationPhase
     ? walkGesture : null;
 
   if (!isInitialized) return null;
@@ -1181,10 +1354,13 @@ export default function GlobalLogiCopilot() {
       {/* 1. FREE-FLOATING, DRAGGABLE & FLYING MASCOT CHARACTER          */}
       {/* ------------------------------------------------------------- */}
       <motion.div
-        drag
+        data-logi-ui="true"
+        drag={!studioLogi && !gestures.power}
+        data-logi-mode={studioLogi ? "studio" : "general"}
         dragMomentum={false}
         dragElastic={0.1}
         onDragStart={() => {
+          gestures.cancel();
           if (navigationActiveRef.current) cancelNavigation();
           isWalkingRef.current = false;
           setIsWalking(false);
@@ -1209,7 +1385,7 @@ export default function GlobalLogiCopilot() {
       >
         {/* Holographic Speech Bubble that travels directly with Logi */}
         <AnimatePresence>
-          {showSpeechBubble && !navigationPhase && (
+          {(studioLogi ? !!studioLogi.bubble : showSpeechBubble) && !navigationPhase && !gestures.power && (
             <motion.div
               initial={{ opacity: 0, y: 10, scale: 0.85 }}
               animate={{ opacity: 1, y: 0, scale: 1 }}
@@ -1232,6 +1408,8 @@ export default function GlobalLogiCopilot() {
                 <button
                   onClick={(e) => {
                     e.stopPropagation();
+                    const studioBubble = studioActiveRef.current ? document.getElementById("stBub") : null;
+                    if (studioBubble) studioBubble.hidden = true;
                     setShowSpeechBubble(false);
                   }}
                   className="text-slate-400 hover:text-white"
@@ -1240,7 +1418,7 @@ export default function GlobalLogiCopilot() {
                 </button>
               </div>
               <div className="leading-snug text-slate-200">
-                {renderInlineFormatted(speechBubbleText)}
+                {renderInlineFormatted(studioLogi?.bubble || speechBubbleText)}
               </div>
             </motion.div>
           )}
@@ -1252,31 +1430,11 @@ export default function GlobalLogiCopilot() {
           aria-label={isOpen ? "Close Logi assistant" : "Open Logi assistant"}
           aria-expanded={isOpen}
           ref={mascotRef}
-          onClick={(e) => {
-            e.stopPropagation();
-            if (!isDragging) {
-              if (navigationActiveRef.current) cancelNavigation();
-              setIsOpen((prev) => {
-                const nextOpen = !prev;
-                if (!nextOpen) {
-                  // Closing:
-                  setBotState("happy");
-                  if (!hasUserMovedRef.current) {
-                    flyMascotTo(window.innerWidth - 120, Math.max(window.innerHeight - 180, 20));
-                  }
-                  setTimeout(() => setBotState("idle"), 1200);
-                } else {
-                  // Opening:
-                  setBotState("wave");
-                  if (!hasUserMovedRef.current) {
-                    flyMascotTo(window.innerWidth - 120, Math.max(40, window.innerHeight - 380), "wave");
-                  }
-                  setTimeout(() => setBotState("idle"), 1600);
-                }
-                return nextOpen;
-              });
-            }
-          }}
+          {...gestures.handlers}
+          title="Tap Logi to chat · hold anywhere to aim a beam · double-tap anywhere to summon phone"
+          data-logi-trigger="true"
+          data-logi-power={gestures.power || (gestures.charging ? "charging" : "none")}
+          style={studioLogi ? { width: studioLogi.width, height: studioLogi.height } : undefined}
           className="relative block w-[120px] h-[130px] rounded-xl focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-cyan-400 drop-shadow-[0_8px_16px_rgba(6,182,212,0.25)] cursor-pointer"
         >
           <motion.span
@@ -1293,12 +1451,14 @@ export default function GlobalLogiCopilot() {
               ? { duration: 1.1, times: [0, 0.12, 0.38, 0.65, 0.9, 1], ease: "easeInOut" }
               : { duration: 0 }}
           >
-          <ByteSprite
+          <span className="relative block w-full" style={{ transform: gestures.power && powerFacesLeft ? "scaleX(-1)" : undefined }}>
+          {gestures.power ? <LogiAimSprite {...powerArm} handPose={gestures.power === "phone" ? "open" : "pointing"} /> : <ByteSprite
             speechBeat={speechBeat}
             pose={
               navigationPhase === "moving" ? (walkDirection === -1 ? "movingLeft" : "moving")
                 : navigationPhase === "pointing" || navigationPhase === "tapping" ? "pointing"
                   : navigationPhase === "celebrating" ? "happy"
+                    : studioLogi ? (isSpeaking && studioLogi.pose === "idle" ? "speaking" : studioLogi.pose)
                     : isDragging || botState === "flight" ? "moving"
                       : isSpeaking ? "speaking"
                         : activeWalkGesture === "backflip" ? "backflipping"
@@ -1311,10 +1471,13 @@ export default function GlobalLogiCopilot() {
                                   : botState === "tap" ? "review"
                                     : "idle"
             }
-          />
+          />}
+          </span>
           </motion.span>
         </button>
       </motion.div>
+
+      <LogiPowerEffects effect={gestures.effect} origin={powerOrigin} phoneStart={phoneStart} />
 
       {navigationPhase === "tapping" && (
         <span
@@ -1508,9 +1671,12 @@ export default function GlobalLogiCopilot() {
                   </p>
 
                   <form onSubmit={handleLeadSubmit} className="space-y-2">
+                    {leadError && <p role="alert" className="text-xs text-red-300">{leadError}</p>}
                     <input
                       type="text"
                       placeholder="Your Full Name *"
+                      maxLength={120}
+                      disabled={isSubmittingLead}
                       required
                       value={leadName}
                       onChange={(e) => setLeadName(e.target.value)}
@@ -1519,6 +1685,8 @@ export default function GlobalLogiCopilot() {
                     <input
                       type="text"
                       placeholder="Email or WhatsApp / Phone *"
+                      maxLength={200}
+                      disabled={isSubmittingLead}
                       required
                       value={leadContact}
                       onChange={(e) => setLeadContact(e.target.value)}
@@ -1564,6 +1732,8 @@ export default function GlobalLogiCopilot() {
                   <Send className="w-3.5 h-3.5 text-black" />
                 </button>
               </form>
+              {!leadSubmitted && <button type="button" onClick={() => { setLeadError(""); setShowLeadForm(true); }}
+                className="mt-2 text-xs text-cyan-300 underline underline-offset-4">Contact the FLML team</button>}
             </div>
           </motion.div>
         )}
